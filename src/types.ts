@@ -12,6 +12,9 @@ export interface HostFile {
   piiCount: number;
   secretCount: number;
   chunksCount: number;
+  pages?: number;
+  isPdf?: boolean;
+  extractionStatus?: 'EXTRACTED' | 'FAILED';
   uploadedAt: string;
   syncedToBackend: boolean;
 }

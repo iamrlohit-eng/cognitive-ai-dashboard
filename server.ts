@@ -7,8 +7,12 @@ import path from 'node:path';
 
 const PORT = Number(process.env.PORT) || 3000;
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
-const DEFAULT_GROQ_MODEL = 'llama-3.1-8b-instant';
+const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
 const SIMILARITY_THRESHOLD = 0.25;
+
+function readEnvClean(name: string): string {
+  return (process.env[name] ?? '').trim().replace(/^["']|["']$/g, '');
+}
 
 const HELP_SYSTEM_PROMPT = `You are the Cognitive AI Help Assistant for the Cognitive AI Dashboard (CyberTechies Project).
 
@@ -31,6 +35,7 @@ interface StoredFile {
   piiCount: number;
   secretCount: number;
   chunksCount: number;
+  pages: number;
   scrubbedContent: string;
   uploadedAt: string;
 }
@@ -197,6 +202,33 @@ function maskPiiAndSecrets(text: string): {
   };
 }
 
+function containsRawPdfMarkers(text: string): boolean {
+  return (
+    text.includes('%PDF-') ||
+    /\b\d+\s+\d+\s+obj\b/.test(text) ||
+    text.includes('endobj') ||
+    text.includes('/FlateDecode')
+  );
+}
+
+function splitParagraphAtWordBoundary(para: string, maxLen: number = 400): string[] {
+  const result: string[] = [];
+  let remaining = para.trim();
+  while (remaining.length > maxLen) {
+    let splitIdx = remaining.lastIndexOf(' ', maxLen);
+    if (splitIdx < Math.floor(maxLen * 0.5)) {
+      splitIdx = maxLen;
+    }
+    const piece = remaining.slice(0, splitIdx).trim();
+    if (piece) result.push(piece);
+    remaining = remaining.slice(splitIdx).trim();
+  }
+  if (remaining) {
+    result.push(remaining);
+  }
+  return result;
+}
+
 function chunkText(text: string, filename: string): StoredChunk[] {
   const paragraphs = text
     .split(/\n{2,}/)
@@ -205,21 +237,20 @@ function chunkText(text: string, filename: string): StoredChunk[] {
 
   const pieces: string[] = [];
   for (const para of paragraphs) {
-    if (para.length <= 450) {
+    if (para.length <= 400) {
       pieces.push(para);
     } else {
-      for (let i = 0; i < para.length; i += 400) {
-        const slice = para.slice(i, i + 400).trim();
-        if (slice) pieces.push(slice);
-      }
+      pieces.push(...splitParagraphAtWordBoundary(para, 400));
     }
   }
 
   if (pieces.length === 0 && text.trim()) {
-    pieces.push(text.trim().slice(0, 450));
+    pieces.push(text.trim().slice(0, 400));
   }
 
-  return pieces.map((piece, idx) => ({
+  const cleanPieces = pieces.filter((piece) => !containsRawPdfMarkers(piece));
+
+  return cleanPieces.map((piece, idx) => ({
     id: `${filename}::chunk_${idx + 1}`,
     chunkId: String(idx + 1),
     filename,
@@ -279,16 +310,16 @@ async function startServer() {
     res.json({
       ok: true,
       port: PORT,
-      groqConfigured: Boolean(process.env.GROQ_API_KEY?.trim()),
-      groqModel: process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL,
+      groqConfigured: Boolean(readEnvClean('GROQ_API_KEY')),
+      groqModel: DEFAULT_GROQ_MODEL,
       files: state.files.length,
       chunks: state.chunks.length,
     });
   });
 
   app.get('/api/help-chat/status', (_req: Request, res: Response) => {
-    const configured = Boolean(process.env.GROQ_API_KEY?.trim());
-    const model = process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL;
+    const configured = Boolean(readEnvClean('GROQ_API_KEY'));
+    const model = DEFAULT_GROQ_MODEL;
     res.json({
       ok: true,
       provider: 'groq',
@@ -301,6 +332,7 @@ async function startServer() {
   app.post('/api/ingest', (req: Request, res: Response) => {
     const rawName = req.body?.filename ?? req.body?.file_name;
     const rawContent = req.body?.content;
+    const pages = Math.max(1, Number(req.body?.pages) || 1);
 
     if (typeof rawName !== 'string' || !rawName.trim()) {
       res.status(400).json({ ok: false, error: 'Valid filename is required.' });
@@ -308,6 +340,19 @@ async function startServer() {
     }
     if (typeof rawContent !== 'string') {
       res.status(400).json({ ok: false, error: 'File content string is required.' });
+      return;
+    }
+
+    if (containsRawPdfMarkers(rawContent)) {
+      logFirewall(
+        'PDF_BINARY_REJECTED',
+        `Rejected unextracted PDF binary payload for ${path.basename(rawName.trim())}`,
+        'MEDIUM'
+      );
+      res.status(400).json({
+        ok: false,
+        error: 'PDF extraction failed. This PDF is scanned image, please upload .txt version.',
+      });
       return;
     }
 
@@ -331,6 +376,7 @@ async function startServer() {
       piiCount: scan.piiCount,
       secretCount: scan.secretCount,
       chunksCount: createdChunks.length,
+      pages,
       scrubbedContent: scan.maskedText,
       uploadedAt: utcTime(),
     });
@@ -341,15 +387,17 @@ async function startServer() {
     const totalMasked = scan.piiCount + scan.secretCount;
     logFirewall(
       'INGESTED',
-      `${filename}: ${createdChunks.length} chunks, ${totalMasked} masked, sha256=${hash.slice(0, 12)}...`,
+      `${filename}: ${pages} pages, ${createdChunks.length} chunks, ${totalMasked} masked, sha256=${hash.slice(0, 12)}...`,
       scan.secretCount > 0 ? 'CRITICAL' : scan.piiCount > 0 ? 'MEDIUM' : 'LOW'
     );
 
     res.json({
       ok: true,
       status: 'INGESTED',
+      extraction_status: 'EXTRACTED',
       filename,
       hash,
+      pages,
       pii_masked: scan.piiCount,
       secrets_found: scan.secretCount,
       pii_breakdown: scan.breakdown,
@@ -527,7 +575,7 @@ async function startServer() {
     }
 
     if (cmd === '/status') {
-      const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
+      const groqConfigured = Boolean(readEnvClean('GROQ_API_KEY'));
       res.json({
         ok: true,
         command: '/status',
@@ -608,7 +656,7 @@ async function startServer() {
       secrets_blocked: state.secretsBlocked,
       vram_usage: `${heapUsedMb} MB Heap / ${rssMb} MB RSS`,
       cpu_usage: `${Math.min(95, Math.max(4, Math.round((state.chunks.length + 2) * 1.8)))}%`,
-      groq_configured: Boolean(process.env.GROQ_API_KEY?.trim()),
+      groq_configured: Boolean(readEnvClean('GROQ_API_KEY')),
       firewall_logs: state.firewallLogs,
     });
   });
@@ -643,7 +691,7 @@ async function startServer() {
       return;
     }
 
-    const apiKey = process.env.GROQ_API_KEY?.trim();
+    const apiKey = readEnvClean('GROQ_API_KEY');
     if (!apiKey) {
       res.status(503).json({
         ok: false,
@@ -653,7 +701,7 @@ async function startServer() {
       return;
     }
 
-    const model = process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL;
+    const model = DEFAULT_GROQ_MODEL;
 
     try {
       const upstream = await fetch(GROQ_ENDPOINT, {
@@ -669,9 +717,9 @@ async function startServer() {
             { role: 'user', content: question },
           ],
           temperature: 0.2,
-          max_tokens: 450,
+          max_tokens: 1024,
         }),
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(20000),
       });
 
       if (!upstream.ok) {
@@ -686,9 +734,10 @@ async function startServer() {
         const status = upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status;
         res.status(status).json({
           ok: false,
+          model,
           error:
             upstream.status === 401
-              ? 'Groq API authentication failed. Verify GROQ_API_KEY in Secrets.'
+              ? 'Groq API authentication failed. Verify GROQ_API_KEY in Secrets (invalid or expired key).'
               : upstream.status === 429
                 ? 'Groq API rate limit reached. Please try again shortly.'
                 : upstreamMessage
@@ -782,7 +831,7 @@ async function startServer() {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

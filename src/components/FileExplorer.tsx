@@ -7,6 +7,8 @@ interface FileExplorerProps {
   files: HostFile[];
   selectedFileId: string | null;
   isUploading: boolean;
+  uploadError?: string | null;
+  onClearUploadError?: () => void;
   onSelectFile: (file: HostFile) => void;
   onUploadFiles: (fileList: FileList) => void;
 }
@@ -15,6 +17,8 @@ export default function FileExplorer({
   files,
   selectedFileId,
   isUploading,
+  uploadError,
+  onClearUploadError,
   onSelectFile,
   onUploadFiles,
 }: FileExplorerProps) {
@@ -77,6 +81,28 @@ export default function FileExplorer({
             className="w-full rounded-xl bg-[#FAFAFA] border border-[#E5E5E5] focus:border-[#FF6A00] outline-none pl-8 pr-2.5 py-1.5 text-xs text-[#050505] placeholder:text-[#9CA3AF]"
           />
         </div>
+        {uploadError && (
+          <div
+            role="alert"
+            className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-2.5 text-[11px] text-[#B91C1C] space-y-1"
+          >
+            <div className="flex items-center justify-between gap-2 font-bold">
+              <span>PDF Parse Error - Upload .txt version</span>
+              {onClearUploadError && (
+                <button
+                  type="button"
+                  onClick={onClearUploadError}
+                  className="text-[10px] font-semibold underline cursor-pointer shrink-0"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+            <p className="text-[10px] leading-snug text-[#991B1B]">
+              {uploadError}
+            </p>
+          </div>
+        )}
       </div>
 
       {/* File List */}
@@ -90,7 +116,7 @@ export default function FileExplorer({
                 : 'No matching files.'}
             </p>
             <p className="text-[11px] text-[#737373]">
-              Upload .txt, .md, .json, .py, .log, or .csv files to inspect and scrub.
+              Upload .pdf, .txt, .md, .json, .py, .log, or .csv files to extract and scrub.
             </p>
           </div>
         ) : (
@@ -130,6 +156,11 @@ export default function FileExplorer({
                   <span className="font-mono-terminal text-[#737373] tabular-nums truncate">
                     {file.shortHash}
                   </span>
+                </div>
+
+                <div className="mt-1.5 pt-1.5 border-t border-[#F0F0F0] font-mono-terminal text-[10px] text-[#525252] tabular-nums truncate">
+                  Pages: {file.pages ?? 1} | Chunks: {file.chunksCount} | Status:{' '}
+                  {file.extractionStatus ?? 'EXTRACTED'}
                 </div>
               </button>
             );

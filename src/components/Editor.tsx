@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, FileWarning, Play, Shield, Trash2 } from 'lucide-react';
+import { Download, Eye, EyeOff, FileWarning, Play, Shield, Trash2 } from 'lucide-react';
 import type { HostFile, ShellLogEntry } from '../types';
 import { getBadge } from '../utils/badges';
 import { formatMegabytes } from '../utils/formatter';
@@ -39,6 +39,22 @@ export default function Editor({
   const lines = displayedContent ? displayedContent.split(/\r?\n/) : [];
   const badge = file ? getBadge(file.piiCount, file.secretCount) : null;
 
+  const handleDownloadTxt = () => {
+    if (!file) return;
+    const baseName = file.name.replace(/\.[^/.]+$/, '') || 'extracted';
+    const blob = new Blob([file.scrubbedContent || file.content], {
+      type: 'text/plain;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${baseName}.txt`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <section className="flex-1 min-w-0 bg-[#FAFAFA] flex flex-col min-h-0">
       {/* Section Header */}
@@ -65,31 +81,42 @@ export default function Editor({
         </div>
 
         {file && (
-          <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#F4F4F5] border border-[#EBEBEB] shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setViewMode('scrubbed')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                viewMode === 'scrubbed'
-                  ? 'bg-white text-[#050505] shadow-xs font-semibold'
-                  : 'text-[#666666] hover:text-[#050505]'
-              }`}
+              onClick={handleDownloadTxt}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-[#E5E5E5] bg-white text-[#171717] hover:border-[#171717] transition-colors cursor-pointer whitespace-nowrap"
             >
-              <EyeOff className="w-3 h-3" />
-              <span>Scrubbed</span>
+              <Download className="w-3 h-3" />
+              <span>Download as .txt</span>
             </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('raw')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                viewMode === 'raw'
-                  ? 'bg-white text-[#050505] shadow-xs font-semibold'
-                  : 'text-[#666666] hover:text-[#050505]'
-              }`}
-            >
-              <Eye className="w-3 h-3" />
-              <span>Raw</span>
-            </button>
+
+            <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#F4F4F5] border border-[#EBEBEB] shrink-0">
+              <button
+                type="button"
+                onClick={() => setViewMode('scrubbed')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  viewMode === 'scrubbed'
+                    ? 'bg-white text-[#050505] shadow-xs font-semibold'
+                    : 'text-[#666666] hover:text-[#050505]'
+                }`}
+              >
+                <EyeOff className="w-3 h-3" />
+                <span>Scrubbed</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('raw')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  viewMode === 'raw'
+                    ? 'bg-white text-[#050505] shadow-xs font-semibold'
+                    : 'text-[#666666] hover:text-[#050505]'
+                }`}
+              >
+                <Eye className="w-3 h-3" />
+                <span>Raw</span>
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -121,7 +148,15 @@ export default function Editor({
                 <span className="text-[#050505] font-medium">{file.hash}</span>
               </span>
               <span className="tabular-nums">
-                PII:{' '}
+                Pages:{' '}
+                <span className="text-[#050505] font-semibold">
+                  {file.pages ?? 1}
+                </span>{' '}
+                · Chunks:{' '}
+                <span className="text-[#050505] font-semibold">
+                  {file.chunksCount}
+                </span>{' '}
+                · PII:{' '}
                 <span className="text-[#B45309] font-semibold">
                   {file.piiCount}
                 </span>{' '}

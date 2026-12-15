@@ -252,7 +252,7 @@ export default function CompanionChatbot({
                           : mode === 'docs'
                             ? 'Cognitive AI (RAG)'
                             : msg.provider === 'groq'
-                              ? `Groq · ${msg.model || 'llama-3.1-8b-instant'}`
+                              ? `Groq · ${msg.model || 'openai/gpt-oss-120b'}`
                               : msg.provider === 'groq-guard'
                                 ? 'Policy Guard'
                                 : msg.isOffline

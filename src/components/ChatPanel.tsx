@@ -25,7 +25,7 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
   const [isVoiceActive, setIsVoiceActive] = useState(false);
   const [voiceDetected, setVoiceDetected] = useState(false);
   const [groqConfigured, setGroqConfigured] = useState<boolean | null>(null);
-  const [groqModel, setGroqModel] = useState<string>('llama-3.1-8b-instant');
+  const [groqModel, setGroqModel] = useState<string>('openai/gpt-oss-120b');
   const mainEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {

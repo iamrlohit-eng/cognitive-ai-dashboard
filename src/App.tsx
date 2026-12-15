@@ -15,6 +15,7 @@ import {
   getBadge,
   scanContentLocally,
 } from './utils/badges';
+import { extractTextFromFile } from './utils/fileExtractor';
 import { formatTimestamp } from './utils/formatter';
 
 type ScreenStage = 'title' | 'landing' | 'gate' | 'workspace';
@@ -31,6 +32,7 @@ export default function App() {
   const [files, setFiles] = useState<HostFile[]>([]);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const [shellLogs, setShellLogs] = useState<ShellLogEntry[]>([
     {
@@ -106,19 +108,38 @@ export default function App() {
 
   const handleUploadFiles = async (fileList: FileList) => {
     setIsUploading(true);
+    setUploadError(null);
     const newFiles: HostFile[] = [];
 
     for (let i = 0; i < fileList.length; i++) {
       const rawFile = fileList[i];
-      const content = await rawFile.text();
+      const extracted = await extractTextFromFile(rawFile);
+
+      if (!extracted.ok) {
+        const errMsg =
+          extracted.error ||
+          'PDF extraction failed. This PDF is scanned image, please upload .txt version.';
+        setUploadError(errMsg);
+        appendShellLog('error', `[UPLOAD ERROR] ${rawFile.name}: ${errMsg}`);
+        appendTerminalLog('error', `[UPLOAD ERROR] ${rawFile.name}: ${errMsg}`);
+        continue;
+      }
+
+      const content = extracted.text;
       const localScan = scanContentLocally(content);
       const localHash = await computeSha256Hex(content);
 
-      const res = await ingestFile(rawFile.name, content);
-      const online = Boolean(res.ok);
-      if (online || !res.message) {
-        setBackendOnline(online);
+      const res = await ingestFile(rawFile.name, content, extracted.pages);
+      if (!res.ok) {
+        const errMsg = res.message || 'PDF Parse Error - Upload .txt version';
+        setUploadError(errMsg);
+        appendShellLog('error', `[INGEST ERROR] ${rawFile.name}: ${errMsg}`);
+        appendTerminalLog('error', `[INGEST ERROR] ${rawFile.name}: ${errMsg}`);
+        continue;
       }
+
+      const online = !res.simulated;
+      setBackendOnline(online);
 
       const piiCount =
         online && res.pii_masked !== undefined
@@ -129,6 +150,8 @@ export default function App() {
           ? res.secrets_found
           : localScan.secretCount;
       const hash = res.hash || localHash;
+      const pages = res.pages ?? extracted.pages;
+      const chunksCount = res.chunks ?? 1;
       const badge = getBadge(piiCount, secretCount).label;
 
       const hostFile: HostFile = {
@@ -142,7 +165,10 @@ export default function App() {
         badge,
         piiCount,
         secretCount,
-        chunksCount: res.chunks ?? 1,
+        chunksCount,
+        pages,
+        isPdf: extracted.isPdf,
+        extractionStatus: 'EXTRACTED',
         uploadedAt: formatTimestamp(),
         syncedToBackend: online,
       };
@@ -152,18 +178,22 @@ export default function App() {
       if (online) {
         appendShellLog(
           secretCount > 0 ? 'error' : piiCount > 0 ? 'warning' : 'success',
-          `[INGEST] ${rawFile.name} -> [${badge}] (${piiCount} PII, ${secretCount} Secrets, SHA:${hash.slice(0, 8)})`
+          `[INGEST] ${rawFile.name} -> [${badge}] (${pages} Pages, ${chunksCount} Chunks, ${piiCount} PII, ${secretCount} Secrets, SHA:${hash.slice(0, 8)})`
         );
       } else {
         appendShellLog(
           'warning',
-          `[LOCAL ONLY] ${rawFile.name} (${res.message || 'Backend fallback'}) [${badge}]`
+          `[LOCAL ONLY] ${rawFile.name} (${pages} Pages, ${chunksCount} Chunks) [${badge}]`
         );
       }
     }
 
     if (newFiles.length > 0) {
-      setFiles((prev) => [...prev, ...newFiles]);
+      setFiles((prev) => {
+        const uploadedNames = new Set(newFiles.map((f) => f.name));
+        const kept = prev.filter((f) => !uploadedNames.has(f.name));
+        return [...kept, ...newFiles];
+      });
       setSelectedFileId(newFiles[newFiles.length - 1].id);
       setMobilePane('editor');
     }
@@ -442,6 +472,8 @@ export default function App() {
             files={files}
             selectedFileId={selectedFileId}
             isUploading={isUploading}
+            uploadError={uploadError}
+            onClearUploadError={() => setUploadError(null)}
             onSelectFile={(file) => {
               setSelectedFileId(file.id);
               setMobilePane('editor');

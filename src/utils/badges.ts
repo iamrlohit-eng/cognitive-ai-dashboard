@@ -45,15 +45,15 @@ export interface LocalScanResult {
 const SECRET_PATTERNS: Array<{ regex: RegExp; replacement: string }> = [
   {
     regex: /(password|passwd|pwd|secret|api_key|apikey|token|access_key)\s*[:=]\s*["']?([^\s"'\n,;]+)["']?/gi,
-    replacement: '$1=[REDACTED_SECRET]',
+    replacement: '$1=<REDACTED_SECRET>',
   },
   {
     regex: /\b(sk-[a-zA-Z0-9]{16,}|ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z\-_]{20,}|xox[baprs]-[a-zA-Z0-9-]{10,})\b/g,
-    replacement: '[REDACTED_TOKEN]',
+    replacement: '<REDACTED_TOKEN>',
   },
   {
     regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-    replacement: '[REDACTED_PRIVATE_KEY]',
+    replacement: '<REDACTED_PRIVATE_KEY>',
   },
 ];
 
@@ -61,22 +61,22 @@ const PII_PATTERNS: Array<{ regex: RegExp; replacement: string }> = [
   // Aadhaar-like 12 digit numbers (spaced or unspaced)
   {
     regex: /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g,
-    replacement: '[MASKED_AADHAAR]',
+    replacement: '<MASKED_AADHAAR>',
   },
   // Phone numbers (international or 10-digit)
   {
     regex: /(\+\d{1,3}[\s-]?)?\b[6-9]\d{9}\b/g,
-    replacement: '[MASKED_PHONE]',
+    replacement: '<MASKED_PHONE>',
   },
   // Email addresses
   {
     regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
-    replacement: '[MASKED_EMAIL]',
+    replacement: '<MASKED_EMAIL>',
   },
   // SSN-like pattern
   {
     regex: /\b\d{3}-\d{2}-\d{4}\b/g,
-    replacement: '[MASKED_SSN]',
+    replacement: '<MASKED_SSN>',
   },
 ];
 

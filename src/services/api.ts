@@ -26,6 +26,7 @@ export interface IngestResponse {
   simulated?: boolean;
   filename: string;
   hash?: string;
+  pages?: number;
   pii_masked?: number;
   secrets_found?: number;
   chunks?: number;
@@ -79,6 +80,7 @@ interface SimFileRecord {
   filename: string;
   sizeBytes: number;
   hash: string;
+  pages: number;
   piiCount: number;
   secretCount: number;
   chunksCount: number;
@@ -219,18 +221,42 @@ export function getHash(text: string): string {
 export function chunkText(text: string, filename = 'document.txt'): SimChunkRecord[] {
   const created: SimChunkRecord[] = [];
   let idx = 1;
-  for (let i = 0; i < text.length; i += 400) {
-    const piece = text.slice(i, i + 400).trim();
-    if (!piece) continue;
-    const chunk: SimChunkRecord = {
-      id: `${filename}::chunk_${idx}`,
-      chunkId: String(idx),
-      filename,
-      text: piece,
-    };
-    backendState.chunks.push(chunk);
-    created.push(chunk);
-    idx++;
+  const paragraphs = text
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  for (const para of paragraphs) {
+    let remaining = para;
+    while (remaining.length > 0) {
+      let piece = remaining;
+      if (remaining.length > 400) {
+        let splitIdx = remaining.lastIndexOf(' ', 400);
+        if (splitIdx < 200) splitIdx = 400;
+        piece = remaining.slice(0, splitIdx).trim();
+        remaining = remaining.slice(splitIdx).trim();
+      } else {
+        remaining = '';
+      }
+      if (
+        !piece ||
+        piece.includes('%PDF') ||
+        /\b\d+\s+\d+\s+obj\b/.test(piece) ||
+        piece.includes('endobj') ||
+        piece.includes('/FlateDecode')
+      ) {
+        continue;
+      }
+      const chunk: SimChunkRecord = {
+        id: `${filename}::chunk_${idx}`,
+        chunkId: String(idx),
+        filename,
+        text: piece,
+      };
+      backendState.chunks.push(chunk);
+      created.push(chunk);
+      idx++;
+    }
   }
   backendState.totalChunks = backendState.chunks.length;
   return created;
@@ -292,6 +318,21 @@ function simulateChat(question: string): ChatResponse {
       sources: [],
       confidence: 'Protected',
       trust_score: '100%',
+    };
+  }
+
+  if (/\b(summarize|summary|overview|contents|what is in|whats in|describe)\b/i.test(question)) {
+    const topChunks = backendState.chunks.slice(0, 3);
+    const summaryLines = topChunks.map(
+      (c) => `• [${c.filename}, Chunk ${c.chunkId}] ${c.text.slice(0, 180)}`
+    );
+    return {
+      ok: true,
+      simulated: true,
+      answer: `Grounded Document Overview (${backendState.files.length} file${backendState.files.length === 1 ? '' : 's'}):\n${summaryLines.join('\n')}`,
+      sources: topChunks.map((c) => ({ file: c.filename, chunk: c.chunkId })),
+      confidence: 'High',
+      trust_score: '90%',
     };
   }
 
@@ -464,7 +505,8 @@ function getSimulatedTelemetry(): TelemetryData {
 // 1. Upload File -> same-origin /api/ingest
 export async function ingestFile(
   filename: string,
-  content: string
+  content: string,
+  pages: number = 1
 ): Promise<IngestResponse> {
   try {
     const res = await fetchWithTimeout(
@@ -472,16 +514,20 @@ export async function ingestFile(
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename, content }),
+        body: JSON.stringify({ filename, content, pages }),
       },
       20000
     );
-    if (res.status === 413) {
+    if (res.status === 400 || res.status === 413) {
       const errData = (await res.json().catch(() => ({}))) as { error?: string };
       return {
         ok: false,
         filename,
-        message: errData.error || 'File exceeds 50 MB server limit.',
+        message:
+          errData.error ||
+          (res.status === 413
+            ? 'File exceeds 50 MB server limit.'
+            : 'PDF Parse Error - Upload .txt version'),
       };
     }
     if (!res.ok) {
@@ -492,6 +538,7 @@ export async function ingestFile(
       ok: true,
       filename: data.filename ?? filename,
       hash: data.hash,
+      pages: Number(data.pages ?? pages),
       pii_masked: Number(data.pii_masked ?? 0),
       secrets_found: Number(data.secrets_found ?? 0),
       chunks: Number(data.chunks ?? 1),
@@ -499,6 +546,23 @@ export async function ingestFile(
       message: data.message,
     };
   } catch {
+    if (
+      content.includes('%PDF-') ||
+      /\b\d+\s+\d+\s+obj\b/.test(content) ||
+      content.includes('endobj')
+    ) {
+      return {
+        ok: false,
+        simulated: true,
+        filename,
+        message:
+          'PDF extraction failed. This PDF is scanned image, please upload .txt version.',
+      };
+    }
+
+    backendState.files = backendState.files.filter((f) => f.filename !== filename);
+    backendState.chunks = backendState.chunks.filter((c) => c.filename !== filename);
+
     const scan = maskPII(content);
     const hash = getHash(content);
     const chunks = chunkText(scan.maskedText, filename);
@@ -508,6 +572,7 @@ export async function ingestFile(
       filename,
       sizeBytes,
       hash,
+      pages,
       piiCount: scan.piiCount,
       secretCount: scan.secretCount,
       chunksCount: chunks.length,
@@ -518,6 +583,7 @@ export async function ingestFile(
       simulated: true,
       filename,
       hash,
+      pages,
       pii_masked: scan.piiCount,
       secrets_found: scan.secretCount,
       chunks: chunks.length,
@@ -582,13 +648,13 @@ export async function getHelpChatStatus(): Promise<HelpChatStatus> {
     return {
       provider: 'groq',
       configured: Boolean(data.configured),
-      model: data.model || 'llama-3.1-8b-instant',
+      model: data.model || 'openai/gpt-oss-120b',
     };
   } catch {
     return {
       provider: 'local',
       configured: false,
-      model: 'llama-3.1-8b-instant',
+      model: 'openai/gpt-oss-120b',
     };
   }
 }
@@ -602,7 +668,7 @@ export async function helpChat(question: string): Promise<ChatResponse> {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question }),
       },
-      16000
+      21000
     );
 
     const data = (await res.json().catch(() => ({}))) as {
@@ -618,11 +684,11 @@ export async function helpChat(question: string): Promise<ChatResponse> {
       return {
         ok: true,
         provider: data.provider ?? 'groq',
-        model: data.model ?? 'llama-3.1-8b-instant',
+        model: data.model ?? 'openai/gpt-oss-120b',
         answer: data.answer,
         sources: [],
         confidence: data.provider === 'groq-guard' ? 'Policy Guard' : 'Groq AI',
-        trust_score: data.model ?? 'llama-3.1-8b-instant',
+        trust_score: data.model ?? 'openai/gpt-oss-120b',
       };
     }
 
@@ -633,7 +699,8 @@ export async function helpChat(question: string): Promise<ChatResponse> {
     return {
       ok: false,
       offline: true,
-      provider: 'groq',
+      provider: 'groq-error',
+      model: data.model ?? 'openai/gpt-oss-120b',
       answer: data.error || `Groq Help Chat failed (HTTP ${res.status}).`,
       sources: [],
     };
