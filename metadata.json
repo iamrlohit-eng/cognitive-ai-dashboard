@@ -1,0 +1,6 @@
+{
+  "name": "Cognitive AI Dashboard",
+  "description": "Private, grounded, zero-retention cybersecurity AI workspace with PII scrubbing, loopback inference, terminal controls, and telemetry hub.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
