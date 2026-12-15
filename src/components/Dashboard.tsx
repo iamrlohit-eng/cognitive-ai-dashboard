@@ -39,7 +39,7 @@ export default function Dashboard({
               DEVELOPER MODE &amp; CYBERSECURITY TELEMETRY HUB
             </h1>
             <p className="text-xs text-[#666666] mt-1">
-              Endpoint: http://127.0.0.1:8000/api/telemetry · Auto-refresh 2s
+              Endpoint: /api/telemetry (Port {data.port}) · Auto-refresh 2s
             </p>
           </div>
 
@@ -77,14 +77,24 @@ export default function Dashboard({
             />
             <div className="relative z-10 flex items-center justify-between text-xs text-[#737373]">
               <span className="font-mono-terminal">CARD 01</span>
-              <span className="px-2 py-0.5 rounded-md border border-[#A7F3D0] bg-[#ECFDF5] text-[#047857] font-mono-terminal font-bold">
-                ONLINE
+              <span
+                className={`px-2 py-0.5 rounded-md border font-mono-terminal font-bold ${
+                  data.online
+                    ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#047857]'
+                    : 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                }`}
+              >
+                {data.online ? 'ONLINE' : 'FALLBACK'}
               </span>
             </div>
             <div className="relative z-10">
-              <div className="text-xs text-[#666666]">FASTAPI BACKEND</div>
-              <div className="text-2xl font-bold mt-1 text-[#047857]">
-                ONLINE
+              <div className="text-xs text-[#666666]">COGNITIVE ENGINE</div>
+              <div
+                className={`text-2xl font-bold mt-1 ${
+                  data.online ? 'text-[#047857]' : 'text-[#B45309]'
+                }`}
+              >
+                {data.online ? 'ONLINE' : 'FALLBACK'}
               </div>
             </div>
             <div className="relative z-10 pt-2.5 border-t border-[#F0F0F0] flex items-center justify-between text-xs text-[#666666] tabular-nums">

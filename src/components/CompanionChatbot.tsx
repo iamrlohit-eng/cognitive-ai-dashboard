@@ -70,7 +70,9 @@ export default function CompanionChatbot({
 
     const res =
       mode === 'docs' ? await chat(question) : await helpChat(question);
-    onBackendStatusChange(Boolean(res.ok));
+    if (mode === 'docs') {
+      onBackendStatusChange(Boolean(res.ok));
+    }
 
     const aiMsg: ChatMessage = {
       id: `cb-a-${Date.now()}`,
@@ -97,13 +99,22 @@ export default function CompanionChatbot({
   const statusText =
     mode === 'help'
       ? helpStatus?.configured
-        ? `GROQ READY · ${helpStatus.model}`
-        : backendOnline
-          ? 'HELP CHAT · /api/help-chat'
-          : 'HELP CHAT · FALLBACK'
+        ? `GROQ LIVE · ${helpStatus.model}`
+        : helpStatus
+          ? 'GROQ_API_KEY NOT SET · FALLBACK MODE'
+          : 'CHECKING GROQ STATUS...'
       : backendOnline
-        ? 'ONLINE · 127.0.0.1:8000'
-        : 'SYNC OFFLINE · 127.0.0.1:8000';
+        ? 'RAG ENGINE · ONLINE'
+        : 'RAG ENGINE · LOCAL FALLBACK';
+
+  const statusColorClass =
+    mode === 'help'
+      ? helpStatus?.configured
+        ? 'text-[#059669]'
+        : 'text-[#B45309]'
+      : backendOnline
+        ? 'text-[#059669]'
+        : 'text-[#B45309]';
 
   return (
     <div className="fixed bottom-3 right-3 sm:bottom-5 sm:right-5 z-[70] flex flex-col items-end gap-2.5 pointer-events-none">
@@ -120,9 +131,7 @@ export default function CompanionChatbot({
                 Cognitive AI Assistant
               </div>
               <div
-                className={`text-[11px] tabular-nums truncate ${
-                  backendOnline ? 'text-[#059669]' : 'text-[#DC2626]'
-                }`}
+                className={`text-[11px] tabular-nums truncate font-medium ${statusColorClass}`}
               >
                 {statusText}
               </div>
@@ -193,6 +202,12 @@ export default function CompanionChatbot({
 
           {/* Messages */}
           <div className="flex-1 overflow-y-auto p-3.5 space-y-3 bg-[#FAFAFA]">
+            {mode === 'help' && helpStatus && !helpStatus.configured && (
+              <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-2.5 text-[11px] text-[#92400E] leading-relaxed">
+                <strong className="font-semibold">GROQ_API_KEY not configured:</strong>{' '}
+                Add <code className="font-mono-terminal">GROQ_API_KEY</code> in AI Studio Secrets for live Groq replies. Offline help is active meanwhile.
+              </div>
+            )}
             {messages.length === 0 ? (
               <div className="space-y-3 py-2">
                 <p className="text-xs leading-relaxed text-[#666666]">
@@ -237,8 +252,12 @@ export default function CompanionChatbot({
                           : mode === 'docs'
                             ? 'Cognitive AI (RAG)'
                             : msg.provider === 'groq'
-                              ? 'Cognitive Help (Groq)'
-                              : 'Cognitive Help'}
+                              ? `Groq · ${msg.model || 'llama-3.1-8b-instant'}`
+                              : msg.provider === 'groq-guard'
+                                ? 'Policy Guard'
+                                : msg.isOffline
+                                  ? 'Groq Error'
+                                  : 'Offline Help Fallback'}
                       </span>
                       <span className="tabular-nums">{msg.timestamp}</span>
                     </div>

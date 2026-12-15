@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, Send } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { VoicePoweredOrb } from '@/components/ui/voice-powered-orb';
-import { chat, helpChat } from '../services/api';
+import { chat, getHelpChatStatus, helpChat } from '../services/api';
 import type { ChatMessage } from '../types';
 import {
   formatConfidence,
@@ -24,11 +24,24 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
   const [isSending, setIsSending] = useState(false);
   const [isVoiceActive, setIsVoiceActive] = useState(false);
   const [voiceDetected, setVoiceDetected] = useState(false);
+  const [groqConfigured, setGroqConfigured] = useState<boolean | null>(null);
+  const [groqModel, setGroqModel] = useState<string>('llama-3.1-8b-instant');
   const mainEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (mode === 'main') {
       mainEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    } else {
+      let active = true;
+      void getHelpChatStatus().then((status) => {
+        if (active) {
+          setGroqConfigured(status.configured);
+          setGroqModel(status.model);
+        }
+      });
+      return () => {
+        active = false;
+      };
     }
   }, [mainMessages, mode, isSending]);
 
@@ -144,7 +157,7 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
     } else {
       setHelpMessages((prev) => [...prev, userMsg]);
       const res = await helpChat(question);
-      onBackendStatusChange(Boolean(res.ok));
+      onBackendStatusChange(true);
 
       const aiMsg: ChatMessage = {
         id: `h-${Date.now()}`,
@@ -258,7 +271,12 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
 
       {/* Messages Area */}
       {mode === 'help' ? (
-        <HelpChat messages={helpMessages} isSending={isSending} />
+        <HelpChat
+          messages={helpMessages}
+          isSending={isSending}
+          groqConfigured={groqConfigured}
+          groqModel={groqModel}
+        />
       ) : (
         <div className="flex-1 overflow-y-auto p-3.5 space-y-3 bg-[#FAFAFA]">
           {mainMessages.length === 0 ? (

@@ -1,13 +1,20 @@
 import { useEffect, useRef } from 'react';
-import { HelpCircle } from 'lucide-react';
+import { AlertTriangle, HelpCircle } from 'lucide-react';
 import type { ChatMessage } from '../types';
 
 interface HelpChatProps {
   messages: ChatMessage[];
   isSending: boolean;
+  groqConfigured?: boolean | null;
+  groqModel?: string;
 }
 
-export default function HelpChat({ messages, isSending }: HelpChatProps) {
+export default function HelpChat({
+  messages,
+  isSending,
+  groqConfigured = null,
+  groqModel = 'llama-3.1-8b-instant',
+}: HelpChatProps) {
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -23,6 +30,16 @@ export default function HelpChat({ messages, isSending }: HelpChatProps) {
           badges. Zero access to your uploaded host documents.
         </span>
       </div>
+
+      {groqConfigured === false && (
+        <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3 text-[11px] text-[#92400E] flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+          <span>
+            <strong className="font-semibold">GROQ_API_KEY not set in Secrets.</strong>{' '}
+            Help Chat is using built-in offline guidance instead of live Groq ({groqModel}).
+          </span>
+        </div>
+      )}
 
       {messages.length === 0 ? (
         <div className="py-8 text-center text-xs text-[#737373]">
@@ -49,8 +66,12 @@ export default function HelpChat({ messages, isSending }: HelpChatProps) {
                 {msg.role === 'user'
                   ? 'YOU'
                   : msg.provider === 'groq'
-                    ? `HELP ASSISTANT · GROQ`
-                    : 'HELP ASSISTANT'}
+                    ? `GROQ · ${msg.model || groqModel}`
+                    : msg.provider === 'groq-guard'
+                      ? 'POLICY GUARD'
+                      : msg.isOffline
+                        ? 'GROQ ERROR'
+                        : 'OFFLINE HELP FALLBACK'}
               </span>
               <span className="tabular-nums">{msg.timestamp}</span>
             </div>

@@ -36,7 +36,7 @@ export default function App() {
     {
       id: 'init-shell',
       level: 'success',
-      message: '[ONLINE] Cognitive AI Engine Ready (FastAPI / Simulated Fallback)',
+      message: '[ONLINE] Cognitive AI Engine Ready (/api/* Security Backend)',
       timestamp: formatTimestamp(),
     },
   ]);
@@ -89,8 +89,8 @@ export default function App() {
         appendShellLog(
           telemetry.online ? 'success' : 'error',
           telemetry.online
-            ? '[ONLINE] Connected to FastAPI backend at http://127.0.0.1:8000'
-            : '[SYNC OFFLINE] Local FastAPI backend is offline'
+            ? '[ONLINE] Connected to Cognitive AI security backend (/api/*)'
+            : '[FALLBACK] Security backend unreachable — running browser fallback'
         );
       }
       return telemetry.online;
@@ -116,7 +116,9 @@ export default function App() {
 
       const res = await ingestFile(rawFile.name, content);
       const online = Boolean(res.ok);
-      setBackendOnline(online);
+      if (online || !res.message) {
+        setBackendOnline(online);
+      }
 
       const piiCount =
         online && res.pii_masked !== undefined
@@ -154,8 +156,8 @@ export default function App() {
         );
       } else {
         appendShellLog(
-          'error',
-          `[SYNC OFFLINE] Local FastAPI backend is offline — loaded ${rawFile.name} locally [${badge}]`
+          'warning',
+          `[LOCAL ONLY] ${rawFile.name} (${res.message || 'Backend fallback'}) [${badge}]`
         );
       }
     }
@@ -376,7 +378,7 @@ export default function App() {
         {/* Right: Backend Status Badge */}
         <div className="flex items-center gap-3 shrink-0">
           <span className="hidden md:inline font-mono-terminal text-[11px] text-[#737373] tabular-nums whitespace-nowrap">
-            127.0.0.1:8000
+            /api/*
           </span>
           <span
             className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border whitespace-nowrap ${
