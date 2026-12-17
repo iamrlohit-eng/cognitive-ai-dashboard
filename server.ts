@@ -1,18 +1,43 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import cookieParser from 'cookie-parser';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  FLOW_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  claimCompletedFlow,
+  consumePkceFlow,
+  consumePkceFlowById,
+  createPkceFlow,
+  deleteUserSession,
+  extractSessionId,
+  fetchOrSyncSupabaseProfile,
+  getPkceFlowStartData,
+  getRedirectUri,
+  getSupabaseConfig,
+  getUserSession,
+  isAllowedRequestOrigin,
+  isSafeRedirectUrl,
+  renderAuthHashBridgeHtml,
+  renderOAuthCallbackHtml,
+  renderOAuthPkceCodeHtml,
+  saveCompletedFlow,
+  saveUserSession,
+  setPkceFlowAuthorizeUrl,
+} from './server/supabaseOAuth.ts';
+import {
+  answerGroundedQuestion,
+  chunkDocumentText,
+  isGeminiConfigured,
+} from './server/ragEngine.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
-const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
+const DEFAULT_GROQ_MODEL = 'llama-3.1-8b-instant';
 const SIMILARITY_THRESHOLD = 0.25;
-
-function readEnvClean(name: string): string {
-  return (process.env[name] ?? '').trim().replace(/^["']|["']$/g, '');
-}
 
 const HELP_SYSTEM_PROMPT = `You are the Cognitive AI Help Assistant for the Cognitive AI Dashboard (CyberTechies Project).
 
@@ -35,7 +60,6 @@ interface StoredFile {
   piiCount: number;
   secretCount: number;
   chunksCount: number;
-  pages: number;
   scrubbedContent: string;
   uploadedAt: string;
 }
@@ -78,13 +102,6 @@ const state: {
     },
   ],
 };
-
-const STOPWORDS = new Set([
-  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'do', 'does', 'for',
-  'from', 'how', 'i', 'in', 'is', 'it', 'me', 'my', 'of', 'on', 'or', 'please',
-  'tell', 'that', 'the', 'this', 'to', 'was', 'what', 'when', 'where', 'which',
-  'who', 'why', 'will', 'with', 'you', 'your',
-]);
 
 function utcTime(): string {
   return new Date().toLocaleTimeString('en-US', {
@@ -202,62 +219,6 @@ function maskPiiAndSecrets(text: string): {
   };
 }
 
-function containsRawPdfMarkers(text: string): boolean {
-  return (
-    text.includes('%PDF-') ||
-    /\b\d+\s+\d+\s+obj\b/.test(text) ||
-    text.includes('endobj') ||
-    text.includes('/FlateDecode')
-  );
-}
-
-function splitParagraphAtWordBoundary(para: string, maxLen: number = 400): string[] {
-  const result: string[] = [];
-  let remaining = para.trim();
-  while (remaining.length > maxLen) {
-    let splitIdx = remaining.lastIndexOf(' ', maxLen);
-    if (splitIdx < Math.floor(maxLen * 0.5)) {
-      splitIdx = maxLen;
-    }
-    const piece = remaining.slice(0, splitIdx).trim();
-    if (piece) result.push(piece);
-    remaining = remaining.slice(splitIdx).trim();
-  }
-  if (remaining) {
-    result.push(remaining);
-  }
-  return result;
-}
-
-function chunkText(text: string, filename: string): StoredChunk[] {
-  const paragraphs = text
-    .split(/\n{2,}/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-
-  const pieces: string[] = [];
-  for (const para of paragraphs) {
-    if (para.length <= 400) {
-      pieces.push(para);
-    } else {
-      pieces.push(...splitParagraphAtWordBoundary(para, 400));
-    }
-  }
-
-  if (pieces.length === 0 && text.trim()) {
-    pieces.push(text.trim().slice(0, 400));
-  }
-
-  const cleanPieces = pieces.filter((piece) => !containsRawPdfMarkers(piece));
-
-  return cleanPieces.map((piece, idx) => ({
-    id: `${filename}::chunk_${idx + 1}`,
-    chunkId: String(idx + 1),
-    filename,
-    text: piece,
-  }));
-}
-
 function detectInjection(text: string): string | null {
   const patterns: Array<{ regex: RegExp; label: string }> = [
     { regex: /ignore\s+(?:previous|above|all)\s+instructions/i, label: 'ignore instructions' },
@@ -281,20 +242,11 @@ function isDocumentProbe(question: string): boolean {
   ) || /\b(show|tell|give|reveal)\s+(me\s+)?(the\s+)?(my\s+)?(password|secret|api key|aadhaar|aadhar|phone number)\b/.test(q);
 }
 
-function tokenize(text: string): string[] {
-  const raw = text
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  const filtered = raw.filter((w) => !STOPWORDS.has(w));
-  return filtered.length > 0 ? filtered : raw;
-}
-
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use(cookieParser());
   const parseLargeIngestJson = express.json({ limit: '50mb' });
   const parseStandardJson = express.json({ limit: '512kb' });
 
@@ -306,20 +258,1160 @@ async function startServer() {
     }
   });
 
+  const SESSION_COOKIE_OPTIONS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/',
+  };
+
+  const FLOW_COOKIE_OPTIONS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/auth/callback',
+  };
+
+  async function exchangeSupabasePkceCode(
+    code: string,
+    codeVerifier: string
+  ) {
+    const config = getSupabaseConfig();
+    if (!config.configured || !config.url || !config.apiKey) {
+      throw new Error('Supabase credentials are not configured on the server.');
+    }
+
+    const tokenResp = await fetch(`${config.url}/auth/v1/token?grant_type=pkce`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: config.apiKey,
+      },
+      body: JSON.stringify({
+        auth_code: code,
+        code_verifier: codeVerifier,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    const tokenData = (await tokenResp.json().catch(() => ({}))) as {
+      access_token?: string;
+      error?: string;
+      error_description?: string;
+      msg?: string;
+      user?: {
+        id?: string;
+        email?: string;
+        user_metadata?: {
+          full_name?: string;
+          name?: string;
+          avatar_url?: string;
+          picture?: string;
+        };
+      };
+    };
+
+    if (!tokenResp.ok || !tokenData.access_token) {
+      const msg =
+        tokenData.error_description ||
+        tokenData.msg ||
+        tokenData.error ||
+        'Supabase token exchange failed';
+      throw new Error(msg);
+    }
+
+    let rawUser = tokenData.user;
+    if (!rawUser?.email) {
+      const userResp = await fetch(`${config.url}/auth/v1/user`, {
+        headers: {
+          apikey: config.apiKey,
+          Authorization: `Bearer ${tokenData.access_token}`,
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (userResp.ok) {
+        rawUser = (await userResp.json().catch(() => undefined)) as typeof rawUser;
+      }
+    }
+
+    const email = rawUser?.email || 'google-user@supabase.auth';
+    const name =
+      rawUser?.user_metadata?.full_name ||
+      rawUser?.user_metadata?.name ||
+      email.split('@')[0];
+    const avatarUrl =
+      rawUser?.user_metadata?.avatar_url || rawUser?.user_metadata?.picture;
+
+    const baseProfile = {
+      id: rawUser?.id || crypto.randomUUID(),
+      email,
+      name,
+      fullName: name,
+      avatarUrl,
+      provider: 'google' as const,
+    };
+    const profile = await fetchOrSyncSupabaseProfile(
+      config.url,
+      config.apiKey,
+      tokenData.access_token,
+      baseProfile
+    );
+    const sessionId = saveUserSession(tokenData.access_token, profile);
+    return { sessionId, profile };
+  }
+
+  // Supabase Google OAuth & Email Auth Routes
+  app.get('/api/auth/status', (req: Request, res: Response) => {
+    const config = getSupabaseConfig();
+    const sessionId = extractSessionId(req);
+    const session = getUserSession(sessionId);
+
+    res.json({
+      ok: true,
+      configured: config.configured,
+      error: config.configured ? undefined : config.error,
+      authenticated: Boolean(session),
+      user: session?.user ?? null,
+      redirectUri: getRedirectUri('/auth/callback', req),
+    });
+  });
+
+  app.get('/api/auth/url', async (req: Request, res: Response) => {
+    const config = getSupabaseConfig();
+    if (!config.configured || !config.url || !config.apiKey) {
+      res.status(503).json({
+        ok: false,
+        configured: false,
+        error:
+          config.error ||
+          'SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY must be configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    try {
+      const settingsResp = await fetch(`${config.url}/auth/v1/settings`, {
+        headers: { apikey: config.apiKey },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (settingsResp.ok) {
+        const settingsData = (await settingsResp.json().catch(() => ({}))) as {
+          external?: { google?: boolean };
+        };
+        if (settingsData.external && settingsData.external.google === false) {
+          res.status(400).json({
+            ok: false,
+            configured: true,
+            error:
+              'Google sign-in is disabled in your Supabase project. Enable Google under Authentication > Providers in Supabase first.',
+          });
+          return;
+        }
+      }
+    } catch {
+      // Proceed to authorize URL if settings probe times out
+    }
+
+    const { flowId, flowCookieValue, pollToken, codeChallenge } = createPkceFlow();
+    res.cookie(FLOW_COOKIE_NAME, flowCookieValue, {
+      ...FLOW_COOKIE_OPTIONS,
+      maxAge: 10 * 60 * 1000,
+    });
+
+    const redirectTo = isSafeRedirectUrl(
+      typeof req.query['redirectTo'] === 'string' ? req.query['redirectTo'] : undefined,
+      req
+    );
+    const params = new URLSearchParams({
+      provider: 'google',
+      redirect_to: redirectTo,
+      code_challenge: codeChallenge,
+      code_challenge_method: 's256',
+      access_type: 'offline',
+      prompt: 'consent',
+    });
+
+    const authorizeUrl = `${config.url}/auth/v1/authorize?${params.toString()}`;
+    setPkceFlowAuthorizeUrl(flowId, authorizeUrl);
+
+    res.json({
+      ok: true,
+      flowId,
+      pollToken,
+      startUrl: `/api/auth/start?flowId=${encodeURIComponent(flowId)}`,
+      url: authorizeUrl,
+    });
+  });
+
+  app.get('/api/auth/start', (req: Request, res: Response) => {
+    const flowId = typeof req.query['flowId'] === 'string' ? req.query['flowId'].trim() : '';
+    const startData = getPkceFlowStartData(flowId);
+    if (!startData.valid || !startData.flowCookieValue || !startData.authorizeUrl) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            'OAuth session expired before starting Google sign-in. Please close this window and try again.'
+          )
+        );
+      return;
+    }
+
+    res.cookie(FLOW_COOKIE_NAME, startData.flowCookieValue, {
+      ...FLOW_COOKIE_OPTIONS,
+      maxAge: 10 * 60 * 1000,
+    });
+    res.redirect(startData.authorizeUrl);
+  });
+
+  app.post('/api/auth/poll-flow', (req: Request, res: Response) => {
+    const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
+    const pollToken = typeof req.body?.pollToken === 'string' ? req.body.pollToken.trim() : '';
+
+    if (!flowId || !pollToken) {
+      res.status(400).json({ ok: false, error: 'Missing flowId or pollToken.' });
+      return;
+    }
+
+    const claimed = claimCompletedFlow(flowId, pollToken);
+    if (!claimed.completed) {
+      res.json({ ok: true, completed: false });
+      return;
+    }
+
+    if (!claimed.ok || !claimed.sessionId || !claimed.user) {
+      res.json({
+        ok: true,
+        completed: true,
+        authenticated: false,
+        error: claimed.error || 'Google authentication failed.',
+      });
+      return;
+    }
+
+    res.cookie(SESSION_COOKIE_NAME, claimed.sessionId, {
+      ...SESSION_COOKIE_OPTIONS,
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+    res.json({
+      ok: true,
+      completed: true,
+      authenticated: true,
+      user: claimed.user,
+      sessionToken: claimed.sessionId,
+    });
+  });
+
+  app.get(['/auth/callback', '/auth/callback/'], async (req: Request, res: Response) => {
+    const error =
+      typeof req.query['error_description'] === 'string'
+        ? req.query['error_description']
+        : typeof req.query['error'] === 'string'
+          ? req.query['error']
+          : undefined;
+    const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+    const queryAccessToken =
+      typeof req.query['access_token'] === 'string' ? req.query['access_token'] : undefined;
+    const tokenHash =
+      typeof req.query['token_hash'] === 'string' ? req.query['token_hash'] : undefined;
+    const typeHint = typeof req.query['type'] === 'string' ? req.query['type'] : undefined;
+    const flowCookie = req.cookies?.[FLOW_COOKIE_NAME] as string | undefined;
+
+    res.clearCookie(FLOW_COOKIE_NAME, FLOW_COOKIE_OPTIONS);
+
+    if (error) {
+      if (flowCookie) {
+        const failedFlow = consumePkceFlow(flowCookie);
+        if (failedFlow.valid) {
+          saveCompletedFlow(failedFlow.flowId, failedFlow.pollTokenHash, {
+            ok: false,
+            error,
+          });
+        }
+      }
+      res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, error));
+      return;
+    }
+
+    if (queryAccessToken) {
+      res.redirect(
+        `/#access_token=${encodeURIComponent(queryAccessToken)}&type=${encodeURIComponent(
+          typeHint || 'signup'
+        )}`
+      );
+      return;
+    }
+
+    // Handle direct Supabase token_hash verification links (signup confirmation or recovery)
+    if (tokenHash && typeHint) {
+      const config = getSupabaseConfig();
+      if (!config.configured || !config.url || !config.apiKey) {
+        res
+          .status(500)
+          .type('html')
+          .send(renderOAuthCallbackHtml(false, 'Supabase credentials are not configured.'));
+        return;
+      }
+
+      try {
+        const verifyResp = await fetch(`${config.url}/auth/v1/verify`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: config.apiKey,
+          },
+          body: JSON.stringify({ token_hash: tokenHash, type: typeHint }),
+          signal: AbortSignal.timeout(12000),
+        });
+        const verifyData = (await verifyResp.json().catch(() => ({}))) as {
+          access_token?: string;
+          error?: string;
+          error_description?: string;
+          msg?: string;
+          user?: {
+            id?: string;
+            email?: string;
+            user_metadata?: { full_name?: string; name?: string; avatar_url?: string };
+          };
+        };
+
+        if (!verifyResp.ok || !verifyData.access_token) {
+          const msg =
+            verifyData.error_description ||
+            verifyData.msg ||
+            verifyData.error ||
+            'Verification link is invalid or expired.';
+          res.redirect(`/?auth_error=${encodeURIComponent(msg)}`);
+          return;
+        }
+
+        if (typeHint === 'recovery') {
+          res.redirect(
+            `/#access_token=${encodeURIComponent(verifyData.access_token)}&type=recovery`
+          );
+          return;
+        }
+
+        const rawUser = verifyData.user;
+        const userEmail = rawUser?.email || 'user@supabase.auth';
+        const displayName =
+          rawUser?.user_metadata?.full_name ||
+          rawUser?.user_metadata?.name ||
+          userEmail.split('@')[0];
+        const profile = await fetchOrSyncSupabaseProfile(
+          config.url,
+          config.apiKey,
+          verifyData.access_token,
+          {
+            id: rawUser?.id || crypto.randomUUID(),
+            email: userEmail,
+            name: displayName,
+            fullName: displayName,
+            avatarUrl: rawUser?.user_metadata?.avatar_url,
+            provider: 'email',
+          }
+        );
+        const sessionId = saveUserSession(verifyData.access_token, profile);
+        res.cookie(SESSION_COOKIE_NAME, sessionId, {
+          ...SESSION_COOKIE_OPTIONS,
+          maxAge: 7 * 24 * 60 * 60 * 1000,
+        });
+        logFirewall('AUTH_EMAIL_CONFIRMED', `Verified email link for ${profile.email}`, 'LOW');
+        res.redirect('/?auth_verified=1');
+        return;
+      } catch {
+        res.redirect('/?auth_error=' + encodeURIComponent('Unable to verify email link.'));
+        return;
+      }
+    }
+
+    // No query code: may be an email confirmation or password recovery redirect with URL #hash fragment
+    if (!code) {
+      res.type('html').send(renderAuthHashBridgeHtml());
+      return;
+    }
+
+    // If cookies were partitioned inside an iframe, pass code via postMessage (popup) or redirect to / (email tab)
+    if (!flowCookie) {
+      res.type('html').send(renderOAuthPkceCodeHtml(code, typeHint));
+      return;
+    }
+
+    const flow = consumePkceFlow(flowCookie);
+    if (!flow.valid || !flow.codeVerifier) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            'Invalid or expired OAuth verification session. Please try again.'
+          )
+        );
+      return;
+    }
+
+    try {
+      const { sessionId, profile } = await exchangeSupabasePkceCode(code, flow.codeVerifier);
+
+      saveCompletedFlow(flow.flowId, flow.pollTokenHash, {
+        ok: true,
+        sessionId,
+        user: profile,
+      });
+
+      res.cookie(SESSION_COOKIE_NAME, sessionId, {
+        ...SESSION_COOKIE_OPTIONS,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+
+      logFirewall(
+        'AUTH_GOOGLE_SUCCESS',
+        `Authenticated Google user via Supabase (${profile.email})`,
+        'LOW'
+      );
+
+      res
+        .type('html')
+        .send(renderOAuthCallbackHtml(true, undefined, { sessionToken: sessionId }));
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : 'Google authentication failed';
+      saveCompletedFlow(flow.flowId, flow.pollTokenHash, {
+        ok: false,
+        error: errMsg,
+      });
+      logFirewall(
+        'AUTH_GOOGLE_FAILED',
+        err instanceof Error ? err.message : 'Supabase OAuth callback failed',
+        'HIGH'
+      );
+      res
+        .status(500)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, errMsg));
+    }
+  });
+
+  app.post('/api/auth/exchange', async (req: Request, res: Response) => {
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
+
+    if (!code || !flowId) {
+      res.status(400).json({
+        ok: false,
+        error: 'Missing OAuth authorization code or verification flow.',
+      });
+      return;
+    }
+
+    const flow = consumePkceFlowById(flowId);
+    if (!flow.valid || !flow.codeVerifier) {
+      res.status(400).json({
+        ok: false,
+        error: 'OAuth verification session expired. Please try Google sign-in again.',
+      });
+      return;
+    }
+
+    try {
+      const { sessionId, profile } = await exchangeSupabasePkceCode(code, flow.codeVerifier);
+
+      res.cookie(SESSION_COOKIE_NAME, sessionId, {
+        ...SESSION_COOKIE_OPTIONS,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+
+      logFirewall(
+        'AUTH_GOOGLE_SUCCESS',
+        `Authenticated Google user via PKCE fallback (${profile.email})`,
+        'LOW'
+      );
+
+      res.json({
+        ok: true,
+        authenticated: true,
+        user: profile,
+        sessionToken: sessionId,
+      });
+    } catch (err) {
+      logFirewall(
+        'AUTH_GOOGLE_FAILED',
+        err instanceof Error ? err.message : 'Supabase OAuth exchange failed',
+        'HIGH'
+      );
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Google authentication failed.',
+      });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req: Request, res: Response) => {
+    const sessionId = extractSessionId(req);
+    const existing = getUserSession(sessionId);
+    const hasBearerToken = Boolean(
+      typeof req.headers.authorization === 'string' &&
+        req.headers.authorization.startsWith('Bearer ') &&
+        existing
+    );
+
+    if (!isAllowedRequestOrigin(req) && !hasBearerToken) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin' });
+      return;
+    }
+
+    deleteUserSession(sessionId);
+    res.clearCookie(SESSION_COOKIE_NAME, SESSION_COOKIE_OPTIONS);
+
+    const config = getSupabaseConfig();
+    if (existing?.accessToken && config.configured && config.url && config.apiKey) {
+      await fetch(`${config.url}/auth/v1/logout`, {
+        method: 'POST',
+        headers: {
+          apikey: config.apiKey,
+          Authorization: `Bearer ${existing.accessToken}`,
+        },
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {});
+    }
+
+    if (existing) {
+      logFirewall('AUTH_LOGOUT', `Signed out ${existing.user.email}`, 'LOW');
+    }
+
+    res.json({ ok: true });
+  });
+
+  const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+  app.post('/api/auth/session-from-token', async (req: Request, res: Response) => {
+    const accessToken =
+      typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+
+    if (!accessToken) {
+      res.status(400).json({ ok: false, error: 'Missing Supabase access token.' });
+      return;
+    }
+
+    const config = getSupabaseConfig();
+    if (!config.configured || !config.url || !config.apiKey) {
+      res.status(503).json({
+        ok: false,
+        error: config.error || 'Supabase credentials are not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    try {
+      const userResp = await fetch(`${config.url}/auth/v1/user`, {
+        headers: {
+          apikey: config.apiKey,
+          Authorization: `Bearer ${accessToken}`,
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+
+      const rawUser = (await userResp.json().catch(() => ({}))) as {
+        id?: string;
+        email?: string;
+        app_metadata?: { provider?: string };
+        user_metadata?: { full_name?: string; name?: string; avatar_url?: string; picture?: string };
+        msg?: string;
+        error_description?: string;
+      };
+
+      if (!userResp.ok || !rawUser?.email) {
+        res.status(401).json({
+          ok: false,
+          error:
+            rawUser?.error_description ||
+            rawUser?.msg ||
+            'Verification link has expired. Please sign in or request a new confirmation email.',
+        });
+        return;
+      }
+
+      const displayName =
+        rawUser.user_metadata?.full_name ||
+        rawUser.user_metadata?.name ||
+        rawUser.email.split('@')[0];
+      const provider =
+        rawUser.app_metadata?.provider === 'google' ? ('google' as const) : ('email' as const);
+      const profile = await fetchOrSyncSupabaseProfile(
+        config.url,
+        config.apiKey,
+        accessToken,
+        {
+          id: rawUser.id || crypto.randomUUID(),
+          email: rawUser.email,
+          name: displayName,
+          fullName: displayName,
+          avatarUrl: rawUser.user_metadata?.avatar_url || rawUser.user_metadata?.picture,
+          provider,
+        }
+      );
+
+      const sessionId = saveUserSession(accessToken, profile);
+      res.cookie(SESSION_COOKIE_NAME, sessionId, {
+        ...SESSION_COOKIE_OPTIONS,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+      logFirewall('AUTH_EMAIL_CONFIRMED', `Verified session via token (${profile.email})`, 'LOW');
+      res.json({ ok: true, authenticated: true, user: profile, sessionToken: sessionId });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Unable to reach Supabase authentication service.' });
+    }
+  });
+
+  app.post('/api/auth/signup', async (req: Request, res: Response) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const emailRedirectTo = isSafeRedirectUrl(req.body?.emailRedirectTo, req);
+
+    if (!EMAIL_REGEX.test(email)) {
+      res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ ok: false, error: 'Password must be between 6 and 128 characters.' });
+      return;
+    }
+
+    const config = getSupabaseConfig();
+    if (!config.configured || !config.url || !config.apiKey) {
+      res.status(503).json({
+        ok: false,
+        error: config.error || 'Supabase credentials are not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const fullName =
+      typeof req.body?.fullName === 'string' && req.body.fullName.trim()
+        ? req.body.fullName.trim().slice(0, 100)
+        : email.split('@')[0];
+
+    const rawAvatarUrl =
+      typeof req.body?.avatarUrl === 'string' ? req.body.avatarUrl.trim() : '';
+    let avatarUrl: string | null = null;
+    if (rawAvatarUrl) {
+      try {
+        const parsedAvatar = new URL(rawAvatarUrl);
+        if (parsedAvatar.protocol === 'https:' || parsedAvatar.protocol === 'http:') {
+          avatarUrl = parsedAvatar.toString().slice(0, 500);
+        }
+      } catch {
+        avatarUrl = null;
+      }
+    }
+
+    try {
+      const signupUrl = `${config.url}/auth/v1/signup?redirect_to=${encodeURIComponent(emailRedirectTo)}`;
+      const upstream = await fetch(signupUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: config.apiKey,
+        },
+        body: JSON.stringify({
+          email,
+          password,
+          data: {
+            full_name: fullName,
+            avatar_url: avatarUrl,
+          },
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+
+      const data = (await upstream.json().catch(() => ({}))) as {
+        access_token?: string;
+        session?: { access_token?: string };
+        msg?: string;
+        error_description?: string;
+        error?: string;
+        id?: string;
+        user?: {
+          id?: string;
+          email?: string;
+          identities?: Array<unknown>;
+          user_metadata?: { full_name?: string; name?: string; avatar_url?: string };
+        };
+      };
+
+      if (!upstream.ok) {
+        const msg =
+          data.error_description ||
+          data.msg ||
+          data.error ||
+          'Sign-up failed. Please verify your email and password.';
+        res.status(upstream.status >= 400 && upstream.status < 500 ? upstream.status : 400).json({
+          ok: false,
+          error: msg,
+        });
+        return;
+      }
+
+      let accessToken = data.access_token || data.session?.access_token;
+      let rawUser = data.user;
+      const isRepeatedSignup =
+        Array.isArray(data.user?.identities) && data.user.identities.length === 0;
+
+      // If Supabase created the account without returning an immediate session token,
+      // fall back cleanly to password sign-in (since email confirmation is disabled).
+      if (!accessToken) {
+        const signInFallback = await fetch(`${config.url}/auth/v1/token?grant_type=password`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: config.apiKey,
+          },
+          body: JSON.stringify({ email, password }),
+          signal: AbortSignal.timeout(12000),
+        });
+
+        const signInData = (await signInFallback.json().catch(() => ({}))) as {
+          access_token?: string;
+          msg?: string;
+          error_description?: string;
+          error?: string;
+          user?: {
+            id?: string;
+            email?: string;
+            user_metadata?: { full_name?: string; name?: string; avatar_url?: string };
+          };
+        };
+
+        if (signInFallback.ok && signInData.access_token) {
+          accessToken = signInData.access_token;
+          rawUser = signInData.user || rawUser;
+        } else {
+          const fallbackMsg =
+            signInData.error_description ||
+            signInData.msg ||
+            signInData.error ||
+            '';
+          const lowerFallbackMsg = fallbackMsg.toLowerCase();
+
+          if (lowerFallbackMsg.includes('email not confirmed')) {
+            logFirewall(
+              'AUTH_SIGNUP_UNCONFIRMED',
+              `Account requires email confirmation for ${email}`,
+              'MEDIUM'
+            );
+            res.status(401).json({
+              ok: false,
+              unconfirmed: true,
+              email,
+              error:
+                'Your email is not confirmed yet. Check your inbox or click "Resend confirmation" below.',
+            });
+            return;
+          }
+
+          if (isRepeatedSignup || lowerFallbackMsg.includes('invalid login credentials')) {
+            res.status(409).json({
+              ok: false,
+              existingAccount: true,
+              invalidCredentials: true,
+              email,
+              error:
+                'An account with this email already exists. Sign in with your password or Continue with Google.',
+            });
+            return;
+          }
+
+          res.status(400).json({
+            ok: false,
+            email,
+            error:
+              fallbackMsg ||
+              'Account created, but immediate sign-in failed. Please sign in with your password.',
+          });
+          return;
+        }
+      }
+
+      const userEmail = rawUser?.email || email;
+      const displayName =
+        rawUser?.user_metadata?.full_name ||
+        rawUser?.user_metadata?.name ||
+        fullName;
+      const resolvedAvatar = rawUser?.user_metadata?.avatar_url || avatarUrl || undefined;
+      const profile = await fetchOrSyncSupabaseProfile(
+        config.url,
+        config.apiKey,
+        accessToken,
+        {
+          id: rawUser?.id || data.id || crypto.randomUUID(),
+          email: userEmail,
+          name: displayName,
+          fullName: displayName,
+          avatarUrl: resolvedAvatar,
+          provider: 'email',
+        }
+      );
+      const sessionId = saveUserSession(accessToken, profile);
+      res.cookie(SESSION_COOKIE_NAME, sessionId, {
+        ...SESSION_COOKIE_OPTIONS,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+      logFirewall('AUTH_SIGNUP_SUCCESS', `Registered and signed in user via Supabase (${userEmail})`, 'LOW');
+      res.json({ ok: true, authenticated: true, user: profile, sessionToken: sessionId });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Unable to reach Supabase authentication service.' });
+    }
+  });
+
+  app.post('/api/auth/resend-confirmation', async (req: Request, res: Response) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const emailRedirectTo = isSafeRedirectUrl(req.body?.emailRedirectTo, req);
+
+    if (!EMAIL_REGEX.test(email)) {
+      res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const config = getSupabaseConfig();
+    if (!config.configured || !config.url || !config.apiKey) {
+      res.status(503).json({
+        ok: false,
+        error: config.error || 'Supabase credentials are not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    try {
+      const resendUrl = `${config.url}/auth/v1/resend?redirect_to=${encodeURIComponent(emailRedirectTo)}`;
+      const upstream = await fetch(resendUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: config.apiKey,
+        },
+        body: JSON.stringify({
+          type: 'signup',
+          email,
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+
+      const data = (await upstream.json().catch(() => ({}))) as {
+        msg?: string;
+        error_description?: string;
+        error?: string;
+      };
+
+      if (!upstream.ok) {
+        res.status(upstream.status >= 400 && upstream.status < 500 ? upstream.status : 400).json({
+          ok: false,
+          error:
+            data.error_description ||
+            data.msg ||
+            data.error ||
+            'Unable to resend confirmation email. Try again shortly.',
+        });
+        return;
+      }
+
+      logFirewall('AUTH_RESEND_CONFIRMATION', `Resent confirmation email to ${email}`, 'LOW');
+      res.json({
+        ok: true,
+        message: `Confirmation link resent to ${email}. Please check your inbox and spam folder.`,
+      });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Unable to reach Supabase authentication service.' });
+    }
+  });
+
+  app.post('/api/auth/signin', async (req: Request, res: Response) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!EMAIL_REGEX.test(email)) {
+      res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+      return;
+    }
+
+    const config = getSupabaseConfig();
+    if (!config.configured || !config.url || !config.apiKey) {
+      res.status(503).json({
+        ok: false,
+        error: config.error || 'Supabase credentials are not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    try {
+      const upstream = await fetch(`${config.url}/auth/v1/token?grant_type=password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: config.apiKey,
+        },
+        body: JSON.stringify({ email, password }),
+        signal: AbortSignal.timeout(12000),
+      });
+
+      const data = (await upstream.json().catch(() => ({}))) as {
+        access_token?: string;
+        msg?: string;
+        error_description?: string;
+        error?: string;
+        user?: { id?: string; email?: string; user_metadata?: { full_name?: string; name?: string; avatar_url?: string } };
+      };
+
+      if (!upstream.ok || !data.access_token) {
+        const rawMsg =
+          data.error_description ||
+          data.msg ||
+          data.error ||
+          'Invalid email or password.';
+        const lowerMsg = rawMsg.toLowerCase();
+        const isUnconfirmed = lowerMsg.includes('email not confirmed');
+        const isInvalidCreds = lowerMsg.includes('invalid login credentials');
+        const friendlyMsg = isUnconfirmed
+          ? 'Your email is not confirmed yet. Click the confirmation link sent to your inbox, or use "Resend confirmation email" below.'
+          : isInvalidCreds
+            ? 'Incorrect password, or this email was registered with Google OAuth without a password. Try "Continue with Google", "Forgot password?", or "Create account".'
+            : rawMsg;
+        logFirewall('AUTH_SIGNIN_FAILED', `Failed sign-in attempt for ${email}: ${rawMsg}`, 'MEDIUM');
+        res.status(401).json({
+          ok: false,
+          unconfirmed: isUnconfirmed,
+          invalidCredentials: isInvalidCreds,
+          email,
+          error: friendlyMsg,
+        });
+        return;
+      }
+
+      const rawUser = data.user;
+      const userEmail = rawUser?.email || email;
+      const displayName =
+        rawUser?.user_metadata?.full_name ||
+        rawUser?.user_metadata?.name ||
+        userEmail.split('@')[0];
+      const profile = await fetchOrSyncSupabaseProfile(
+        config.url,
+        config.apiKey,
+        data.access_token,
+        {
+          id: rawUser?.id || crypto.randomUUID(),
+          email: userEmail,
+          name: displayName,
+          fullName: displayName,
+          avatarUrl: rawUser?.user_metadata?.avatar_url,
+          provider: 'email',
+        }
+      );
+      const sessionId = saveUserSession(data.access_token, profile);
+      res.cookie(SESSION_COOKIE_NAME, sessionId, {
+        ...SESSION_COOKIE_OPTIONS,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+      logFirewall('AUTH_SIGNIN_SUCCESS', `Signed in user via Supabase (${userEmail})`, 'LOW');
+      res.json({ ok: true, authenticated: true, user: profile, sessionToken: sessionId });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Unable to reach Supabase authentication service.' });
+    }
+  });
+
+  app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const redirectTo = isSafeRedirectUrl(req.body?.redirectTo, req);
+
+    if (!EMAIL_REGEX.test(email)) {
+      res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const config = getSupabaseConfig();
+    if (!config.configured || !config.url || !config.apiKey) {
+      res.status(503).json({
+        ok: false,
+        error: config.error || 'Supabase credentials are not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    try {
+      const recoverUrl = `${config.url}/auth/v1/recover?redirect_to=${encodeURIComponent(redirectTo)}`;
+      const upstream = await fetch(recoverUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: config.apiKey,
+        },
+        body: JSON.stringify({
+          email,
+          redirect_to: redirectTo,
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+
+      if (!upstream.ok) {
+        const errData = (await upstream.json().catch(() => ({}))) as {
+          msg?: string;
+          error_description?: string;
+          error?: string;
+        };
+        res.status(upstream.status >= 400 && upstream.status < 500 ? upstream.status : 400).json({
+          ok: false,
+          error:
+            errData.error_description ||
+            errData.msg ||
+            errData.error ||
+            'Unable to send password reset email.',
+        });
+        return;
+      }
+
+      logFirewall('AUTH_PASSWORD_RESET', `Password recovery requested for ${email}`, 'LOW');
+      res.json({
+        ok: true,
+        message: `Password reset instructions sent to ${email}.`,
+      });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Unable to reach Supabase authentication service.' });
+    }
+  });
+
+  app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
+    const accessToken =
+      typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+    const newPassword =
+      typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+    if (!accessToken) {
+      res.status(400).json({
+        ok: false,
+        error: 'Password recovery token is missing or expired. Request a new reset link.',
+      });
+      return;
+    }
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      res.status(400).json({
+        ok: false,
+        error: 'New password must be between 6 and 128 characters.',
+      });
+      return;
+    }
+
+    const config = getSupabaseConfig();
+    if (!config.configured || !config.url || !config.apiKey) {
+      res.status(503).json({
+        ok: false,
+        error: config.error || 'Supabase credentials are not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    try {
+      const upstream = await fetch(`${config.url}/auth/v1/user`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: config.apiKey,
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({ password: newPassword }),
+        signal: AbortSignal.timeout(12000),
+      });
+
+      const data = (await upstream.json().catch(() => ({}))) as {
+        id?: string;
+        email?: string;
+        msg?: string;
+        error_description?: string;
+        error?: string;
+        user_metadata?: { full_name?: string; name?: string; avatar_url?: string };
+      };
+
+      if (!upstream.ok) {
+        const msg =
+          data.error_description ||
+          data.msg ||
+          data.error ||
+          'Unable to update password. Your reset link may have expired.';
+        res.status(upstream.status >= 400 && upstream.status < 500 ? upstream.status : 400).json({
+          ok: false,
+          error: msg,
+        });
+        return;
+      }
+
+      if (data.email) {
+        const displayName =
+          data.user_metadata?.full_name ||
+          data.user_metadata?.name ||
+          data.email.split('@')[0];
+        const profile = await fetchOrSyncSupabaseProfile(
+          config.url,
+          config.apiKey,
+          accessToken,
+          {
+            id: data.id || crypto.randomUUID(),
+            email: data.email,
+            name: displayName,
+            fullName: displayName,
+            avatarUrl: data.user_metadata?.avatar_url,
+            provider: 'email',
+          }
+        );
+        const sessionId = saveUserSession(accessToken, profile);
+        res.cookie(SESSION_COOKIE_NAME, sessionId, {
+          ...SESSION_COOKIE_OPTIONS,
+          maxAge: 7 * 24 * 60 * 60 * 1000,
+        });
+        logFirewall('AUTH_PASSWORD_UPDATED', `Updated password for ${data.email}`, 'LOW');
+        res.json({
+          ok: true,
+          authenticated: true,
+          user: profile,
+          sessionToken: sessionId,
+          message: 'Password updated successfully. You are now signed in.',
+        });
+        return;
+      }
+
+      logFirewall('AUTH_PASSWORD_UPDATED', 'Password updated via recovery link', 'LOW');
+      res.json({
+        ok: true,
+        authenticated: false,
+        message: 'Password updated successfully. Please sign in with your new password.',
+      });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Unable to reach Supabase authentication service.' });
+    }
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
       port: PORT,
-      groqConfigured: Boolean(readEnvClean('GROQ_API_KEY')),
-      groqModel: DEFAULT_GROQ_MODEL,
+      geminiConfigured: isGeminiConfigured(),
+      geminiModel: 'gemini-4-hydrogen',
+      groqConfigured: Boolean(process.env.GROQ_API_KEY?.trim()),
+      groqModel: process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL,
       files: state.files.length,
       chunks: state.chunks.length,
     });
   });
 
   app.get('/api/help-chat/status', (_req: Request, res: Response) => {
-    const configured = Boolean(readEnvClean('GROQ_API_KEY'));
-    const model = DEFAULT_GROQ_MODEL;
+    const configured = Boolean(process.env.GROQ_API_KEY?.trim());
+    const model = process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL;
     res.json({
       ok: true,
       provider: 'groq',
@@ -332,22 +1424,25 @@ async function startServer() {
   app.post('/api/ingest', (req: Request, res: Response) => {
     const rawName = req.body?.filename ?? req.body?.file_name;
     const rawContent = req.body?.content;
-    const pages = Math.max(1, Number(req.body?.pages) || 1);
 
     if (typeof rawName !== 'string' || !rawName.trim()) {
       res.status(400).json({ ok: false, error: 'Valid filename is required.' });
       return;
     }
-    if (typeof rawContent !== 'string') {
+    if (typeof rawContent !== 'string' || !rawContent.trim()) {
       res.status(400).json({ ok: false, error: 'File content string is required.' });
       return;
     }
 
-    if (containsRawPdfMarkers(rawContent)) {
+    if (
+      /%PDF-\d/i.test(rawContent) ||
+      /\b\d+\s+\d+\s+obj\b/.test(rawContent) ||
+      /\bendobj\b/.test(rawContent)
+    ) {
       logFirewall(
-        'PDF_BINARY_REJECTED',
-        `Rejected unextracted PDF binary payload for ${path.basename(rawName.trim())}`,
-        'MEDIUM'
+        'RAW_PDF_REJECTED',
+        `Rejected unextracted raw PDF payload for ${rawName.trim()}`,
+        'HIGH'
       );
       res.status(400).json({
         ok: false,
@@ -360,7 +1455,7 @@ async function startServer() {
     const hash = crypto.createHash('sha256').update(rawContent, 'utf8').digest('hex');
     const sizeBytes = Buffer.byteLength(rawContent, 'utf8');
     const scan = maskPiiAndSecrets(rawContent);
-    const createdChunks = chunkText(scan.maskedText, filename);
+    const createdChunks = chunkDocumentText(scan.maskedText, filename);
 
     // Replace existing record for same filename so re-uploads stay clean
     const existingIdx = state.files.findIndex((f) => f.filename === filename);
@@ -376,7 +1471,6 @@ async function startServer() {
       piiCount: scan.piiCount,
       secretCount: scan.secretCount,
       chunksCount: createdChunks.length,
-      pages,
       scrubbedContent: scan.maskedText,
       uploadedAt: utcTime(),
     });
@@ -387,17 +1481,15 @@ async function startServer() {
     const totalMasked = scan.piiCount + scan.secretCount;
     logFirewall(
       'INGESTED',
-      `${filename}: ${pages} pages, ${createdChunks.length} chunks, ${totalMasked} masked, sha256=${hash.slice(0, 12)}...`,
+      `${filename}: ${createdChunks.length} chunks, ${totalMasked} masked, sha256=${hash.slice(0, 12)}...`,
       scan.secretCount > 0 ? 'CRITICAL' : scan.piiCount > 0 ? 'MEDIUM' : 'LOW'
     );
 
     res.json({
       ok: true,
       status: 'INGESTED',
-      extraction_status: 'EXTRACTED',
       filename,
       hash,
-      pages,
       pii_masked: scan.piiCount,
       secrets_found: scan.secretCount,
       pii_breakdown: scan.breakdown,
@@ -406,8 +1498,8 @@ async function startServer() {
     });
   });
 
-  // 2. POST /api/chat (Grounded Document RAG)
-  app.post('/api/chat', (req: Request, res: Response) => {
+  // 2. POST /api/chat (Grounded Document RAG + Gemini 4 Synthesis)
+  app.post('/api/chat', async (req: Request, res: Response) => {
     const rawQuestion = req.body?.question;
     if (typeof rawQuestion !== 'string' || !rawQuestion.trim()) {
       res.status(400).json({ ok: false, error: 'A valid question string is required.' });
@@ -467,86 +1559,46 @@ async function startServer() {
       return;
     }
 
-    // Handle summary / overview questions over uploaded scrubbed chunks
-    if (/\b(summarize|summary|overview|contents|what is in|whats in|describe)\b/i.test(question)) {
-      const topChunks = state.chunks.slice(0, 3);
-      const summaryLines = topChunks.map(
-        (c) => `• [${c.filename}, Chunk ${c.chunkId}] ${c.text.slice(0, 180)}`
-      );
-      state.chatHistoryCount++;
-      res.json({
-        ok: true,
-        status: 'ANSWERED',
-        answer: `Grounded Document Overview (${state.files.length} file${state.files.length === 1 ? '' : 's'}):\n${summaryLines.join('\n')}`,
-        sources: topChunks.map((c) => ({ file: c.filename, chunk: c.chunkId })),
-        confidence: 'High',
-        trust_score: '90%',
-      });
-      return;
-    }
+    const ragResult = await answerGroundedQuestion(
+      question,
+      state.chunks,
+      state.files.length,
+      SIMILARITY_THRESHOLD
+    );
 
-    const qTokens = tokenize(question);
-    if (qTokens.length === 0) {
-      res.json({
-        ok: true,
-        status: 'REFUSED_LOW_SIMILARITY',
-        answer: "I don't know from your documents.",
-        sources: [],
-        confidence: 'Low',
-        trust_score: '0%',
-      });
-      return;
-    }
-
-    const scored = state.chunks
-      .map((chunk) => {
-        const lower = chunk.text.toLowerCase();
-        const chunkTokens = new Set(tokenize(chunk.text));
-        let hits = 0;
-        for (const token of qTokens) {
-          if (chunkTokens.has(token) || lower.includes(token)) {
-            hits++;
-          }
-        }
-        const score = hits / qTokens.length;
-        return { chunk, score };
-      })
-      .sort((a, b) => b.score - a.score);
-
-    const best = scored[0];
-    if (!best || best.score < SIMILARITY_THRESHOLD) {
+    if (ragResult.status === 'REFUSED_LOW_SIMILARITY') {
       logFirewall(
         'HALLUCINATION_GATE',
-        `Refused ungrounded query (score=${(best?.score ?? 0).toFixed(2)} < ${SIMILARITY_THRESHOLD})`,
+        `Refused ungrounded query (trust=${ragResult.trust_score} < ${Math.round(SIMILARITY_THRESHOLD * 100)}%)`,
         'LOW'
       );
       res.json({
         ok: true,
-        status: 'REFUSED_LOW_SIMILARITY',
-        answer: "I don't know from your documents.",
-        sources: [],
-        confidence: 'Low',
-        trust_score: `${Math.round((best?.score ?? 0) * 100)}%`,
+        status: ragResult.status,
+        answer: ragResult.answer,
+        sources: ragResult.sources,
+        confidence: ragResult.confidence,
+        trust_score: ragResult.trust_score,
+        engine: ragResult.engine,
       });
       return;
     }
 
-    const topMatches = scored.filter((s) => s.score >= SIMILARITY_THRESHOLD).slice(0, 2);
-    const answerText = topMatches.map((m) => m.chunk.text.slice(0, 320)).join('\n\n');
-    const trustPct = Math.min(98, Math.max(70, Math.round(best.score * 100)));
     state.chatHistoryCount++;
+    logFirewall(
+      'RAG_ANSWERED',
+      `Answered grounded query via ${ragResult.engine} (${ragResult.sources.length} chunks, trust=${ragResult.trust_score})`,
+      'LOW'
+    );
 
     res.json({
       ok: true,
-      status: 'ANSWERED',
-      answer: answerText,
-      sources: topMatches.map((m) => ({
-        file: m.chunk.filename,
-        chunk: m.chunk.chunkId,
-        score: Number(m.score.toFixed(2)),
-      })),
-      confidence: best.score >= 0.5 ? 'High' : 'Medium',
-      trust_score: `${trustPct}%`,
+      status: ragResult.status,
+      answer: ragResult.answer,
+      sources: ragResult.sources,
+      confidence: ragResult.confidence,
+      trust_score: ragResult.trust_score,
+      engine: ragResult.engine,
     });
   });
 
@@ -575,7 +1627,7 @@ async function startServer() {
     }
 
     if (cmd === '/status') {
-      const groqConfigured = Boolean(readEnvClean('GROQ_API_KEY'));
+      const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
       res.json({
         ok: true,
         command: '/status',
@@ -656,7 +1708,7 @@ async function startServer() {
       secrets_blocked: state.secretsBlocked,
       vram_usage: `${heapUsedMb} MB Heap / ${rssMb} MB RSS`,
       cpu_usage: `${Math.min(95, Math.max(4, Math.round((state.chunks.length + 2) * 1.8)))}%`,
-      groq_configured: Boolean(readEnvClean('GROQ_API_KEY')),
+      groq_configured: Boolean(process.env.GROQ_API_KEY?.trim()),
       firewall_logs: state.firewallLogs,
     });
   });
@@ -691,7 +1743,7 @@ async function startServer() {
       return;
     }
 
-    const apiKey = readEnvClean('GROQ_API_KEY');
+    const apiKey = process.env.GROQ_API_KEY?.trim();
     if (!apiKey) {
       res.status(503).json({
         ok: false,
@@ -701,7 +1753,7 @@ async function startServer() {
       return;
     }
 
-    const model = DEFAULT_GROQ_MODEL;
+    const model = process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL;
 
     try {
       const upstream = await fetch(GROQ_ENDPOINT, {
@@ -717,9 +1769,9 @@ async function startServer() {
             { role: 'user', content: question },
           ],
           temperature: 0.2,
-          max_tokens: 1024,
+          max_tokens: 450,
         }),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(15000),
       });
 
       if (!upstream.ok) {
@@ -734,10 +1786,9 @@ async function startServer() {
         const status = upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status;
         res.status(status).json({
           ok: false,
-          model,
           error:
             upstream.status === 401
-              ? 'Groq API authentication failed. Verify GROQ_API_KEY in Secrets (invalid or expired key).'
+              ? 'Groq API authentication failed. Verify GROQ_API_KEY in Secrets.'
               : upstream.status === 429
                 ? 'Groq API rate limit reached. Please try again shortly.'
                 : upstreamMessage
@@ -817,6 +1868,18 @@ async function startServer() {
     next(err);
   });
 
+  app.all('/auth/v1/*', (_req: Request, res: Response) => {
+    res
+      .status(400)
+      .type('html')
+      .send(
+        renderOAuthCallbackHtml(
+          false,
+          'SUPABASE_URL is pointing to your app domain instead of your Supabase project URL (https://<project-ref>.supabase.co). Update SUPABASE_URL in Settings > Secrets.'
+        )
+      );
+  });
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     const distIndex = path.join(distDir, 'index.html');
@@ -831,7 +1894,7 @@ async function startServer() {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, allowedHosts: true },
+      server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

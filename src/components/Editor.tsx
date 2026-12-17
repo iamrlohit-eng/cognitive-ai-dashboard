@@ -3,11 +3,17 @@ import { Download, Eye, EyeOff, FileWarning, Play, Shield, Trash2 } from 'lucide
 import type { HostFile, ShellLogEntry } from '../types';
 import { getBadge } from '../utils/badges';
 import { formatMegabytes } from '../utils/formatter';
+import { getTextSizeClass, type TextSizePreset } from '../utils/ideLayout';
+import TextSizeControl from './TextSizeControl';
 
 interface EditorProps {
   file: HostFile | null;
   shellLogs: ShellLogEntry[];
   backendOnline: boolean;
+  fontSize: TextSizePreset;
+  onStepFont: (delta: -1 | 1) => void;
+  onStartShellResize: (e: React.PointerEvent<HTMLDivElement>) => void;
+  onResetShellHeight: () => void;
   onRunScan: () => void;
   onPurge: () => void;
   onCheckStatus: () => void;
@@ -18,6 +24,10 @@ export default function Editor({
   file,
   shellLogs,
   backendOnline,
+  fontSize,
+  onStepFont,
+  onStartShellResize,
+  onResetShellHeight,
   onRunScan,
   onPurge,
   onCheckStatus,
@@ -25,6 +35,7 @@ export default function Editor({
 }: EditorProps) {
   const [viewMode, setViewMode] = useState<'scrubbed' | 'raw'>('scrubbed');
   const shellEndRef = useRef<HTMLDivElement | null>(null);
+  const textClass = getTextSizeClass(fontSize);
 
   useEffect(() => {
     shellEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -41,8 +52,8 @@ export default function Editor({
 
   const handleDownloadTxt = () => {
     if (!file) return;
-    const baseName = file.name.replace(/\.[^/.]+$/, '') || 'extracted';
-    const blob = new Blob([file.scrubbedContent || file.content], {
+    const baseName = file.name.replace(/\.[^/.]+$/, '');
+    const blob = new Blob([displayedContent], {
       type: 'text/plain;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
@@ -51,14 +62,14 @@ export default function Editor({
     link.download = `${baseName}.txt`;
     document.body.appendChild(link);
     link.click();
-    document.body.removeChild(link);
+    link.remove();
     URL.revokeObjectURL(url);
   };
 
   return (
     <section className="flex-1 min-w-0 bg-[#FAFAFA] flex flex-col min-h-0">
       {/* Section Header */}
-      <div className="px-4 py-2.5 border-b border-[#EBEBEB] bg-white flex items-center justify-between gap-3 flex-wrap">
+      <div className="px-4 py-2 border-b border-[#EBEBEB] bg-white flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-3 min-w-0">
           <h2 className="text-xs font-bold tracking-wider text-[#050505] whitespace-nowrap">
             EDITOR &amp; SHELL
@@ -80,45 +91,53 @@ export default function Editor({
           )}
         </div>
 
-        {file && (
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleDownloadTxt}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-[#E5E5E5] bg-white text-[#171717] hover:border-[#171717] transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <Download className="w-3 h-3" />
-              <span>Download as .txt</span>
-            </button>
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <TextSizeControl
+            value={fontSize}
+            onStep={onStepFont}
+            label="Editor & Shell"
+          />
 
-            <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#F4F4F5] border border-[#EBEBEB] shrink-0">
+          {file && (
+            <>
               <button
                 type="button"
-                onClick={() => setViewMode('scrubbed')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  viewMode === 'scrubbed'
-                    ? 'bg-white text-[#050505] shadow-xs font-semibold'
-                    : 'text-[#666666] hover:text-[#050505]'
-                }`}
+                onClick={handleDownloadTxt}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#E5E5E5] bg-white hover:border-[#171717] text-[11px] font-semibold text-[#171717] transition-colors cursor-pointer whitespace-nowrap"
               >
-                <EyeOff className="w-3 h-3" />
-                <span>Scrubbed</span>
+                <Download className="w-3 h-3" />
+                <span>Download as .txt</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('raw')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  viewMode === 'raw'
-                    ? 'bg-white text-[#050505] shadow-xs font-semibold'
-                    : 'text-[#666666] hover:text-[#050505]'
-                }`}
-              >
-                <Eye className="w-3 h-3" />
-                <span>Raw</span>
-              </button>
-            </div>
-          </div>
-        )}
+
+              <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#F4F4F5] border border-[#EBEBEB] shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('scrubbed')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    viewMode === 'scrubbed'
+                      ? 'bg-white text-[#050505] shadow-xs font-semibold'
+                      : 'text-[#666666] hover:text-[#050505]'
+                  }`}
+                >
+                  <EyeOff className="w-3 h-3" />
+                  <span>Scrubbed</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('raw')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    viewMode === 'raw'
+                      ? 'bg-white text-[#050505] shadow-xs font-semibold'
+                      : 'text-[#666666] hover:text-[#050505]'
+                  }`}
+                >
+                  <Eye className="w-3 h-3" />
+                  <span>Raw</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
       </div>
 
       {/* Code / Document Preview */}
@@ -129,7 +148,7 @@ export default function Editor({
             <p className="text-sm font-bold text-[#050505] mb-1">
               No Document Loaded
             </p>
-            <p className="text-xs text-[#666666] mb-4">
+            <p className={`${textClass} text-[#666666] mb-4`}>
               Select a host file from the explorer or upload a new file to inspect
             </p>
             <button
@@ -141,7 +160,7 @@ export default function Editor({
             </button>
           </div>
         ) : (
-          <div className="rounded-xl border border-[#EBEBEB] bg-white p-3 text-xs leading-6 shadow-xs">
+          <div className={`rounded-xl border border-[#EBEBEB] bg-white p-3 ${textClass} shadow-xs`}>
             <div className="px-3 py-2 mb-3 rounded-lg border border-[#EBEBEB] bg-[#FAFAFA] flex flex-wrap items-center justify-between gap-2 font-mono-terminal text-[11px] text-[#666666]">
               <span className="tabular-nums truncate">
                 SHA-256:{' '}
@@ -150,7 +169,7 @@ export default function Editor({
               <span className="tabular-nums">
                 Pages:{' '}
                 <span className="text-[#050505] font-semibold">
-                  {file.pages ?? 1}
+                  {file.pagesCount ?? 1}
                 </span>{' '}
                 · Chunks:{' '}
                 <span className="text-[#050505] font-semibold">
@@ -171,7 +190,7 @@ export default function Editor({
               </span>
             </div>
 
-            <div className="font-mono-terminal">
+            <div className={`font-mono-terminal ${textClass}`}>
               {lines.map((line, idx) => {
                 const hasSecret =
                   line.includes('<REDACTED_') || line.includes('[REDACTED_');
@@ -193,7 +212,7 @@ export default function Editor({
                       {idx + 1}
                     </span>
                     <pre
-                      className={`whitespace-pre-wrap break-all flex-1 ${
+                      className={`whitespace-pre-wrap break-words flex-1 ${
                         hasSecret
                           ? 'text-[#B91C1C] font-medium'
                           : hasPii
@@ -211,8 +230,21 @@ export default function Editor({
         )}
       </div>
 
+      {/* Horizontal IDE Resize Splitter for Shell */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize Shell height"
+        onPointerDown={onStartShellResize}
+        onDoubleClick={onResetShellHeight}
+        title="Drag to resize Shell · Double-click to reset"
+        className="h-1.5 shrink-0 border-t border-[#EBEBEB] bg-[#F5F5F5] hover:bg-[#FF6A00]/25 active:bg-[#FF6A00]/45 cursor-row-resize flex items-center justify-center transition-colors select-none touch-none"
+      >
+        <span className="w-10 h-0.5 rounded-full bg-[#D4D4D4]" />
+      </div>
+
       {/* Shell Box */}
-      <div className="border-t border-[#EBEBEB] bg-white flex flex-col shrink-0">
+      <div className="bg-white flex flex-col shrink-0">
         <div className="px-3.5 py-2 border-b border-[#EBEBEB] bg-[#FAFAFA] flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
             <span className="text-[11px] font-bold text-[#050505] tracking-wider">
@@ -251,7 +283,9 @@ export default function Editor({
           </div>
         </div>
 
-        <div className="h-[108px] overflow-y-auto px-3.5 py-2 space-y-1 font-mono-terminal text-xs bg-white">
+        <div
+          className={`h-[var(--shell-h,120px)] overflow-y-auto px-3.5 py-2 space-y-1 font-mono-terminal ${textClass} bg-white`}
+        >
           {shellLogs.map((log) => {
             const colorClass =
               log.level === 'error'
@@ -262,7 +296,7 @@ export default function Editor({
                     ? 'text-[#047857]'
                     : 'text-[#404040]';
             return (
-              <div key={log.id} className="flex items-start gap-2 leading-5">
+              <div key={log.id} className="flex items-start gap-2">
                 <span className="text-[#9CA3AF] shrink-0 tabular-nums">
                   [{log.timestamp}]
                 </span>

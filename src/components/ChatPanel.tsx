@@ -10,13 +10,27 @@ import {
   formatTimestamp,
   isUnknownDocumentAnswer,
 } from '../utils/formatter';
+import {
+  getSmallMetaSizeClass,
+  getTextSizeClass,
+  type TextSizePreset,
+} from '../utils/ideLayout';
 import HelpChat from './HelpChat';
+import TextSizeControl from './TextSizeControl';
 
 interface ChatPanelProps {
+  fontSize: TextSizePreset;
+  onStepFont: (delta: -1 | 1) => void;
   onBackendStatusChange: (online: boolean) => void;
 }
 
-export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
+export default function ChatPanel({
+  fontSize,
+  onStepFont,
+  onBackendStatusChange,
+}: ChatPanelProps) {
+  const textClass = getTextSizeClass(fontSize);
+  const metaClass = getSmallMetaSizeClass(fontSize);
   const [mode, setMode] = useState<'main' | 'help'>('main');
   const [mainMessages, setMainMessages] = useState<ChatMessage[]>([]);
   const [helpMessages, setHelpMessages] = useState<ChatMessage[]>([]);
@@ -149,6 +163,7 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
         sources: res.sources,
         confidence: res.confidence,
         trustScore: res.trust_score,
+        engine: res.engine,
         isUnknown: isUnknownDocumentAnswer(res.answer),
         isOffline: Boolean(res.offline),
         timestamp: formatTimestamp(),
@@ -175,17 +190,20 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
   };
 
   return (
-    <aside className="w-full lg:w-[356px] shrink-0 border-t lg:border-t-0 lg:border-l border-[#EBEBEB] bg-white flex flex-col min-h-0">
-      {/* Header + Mode Toggle */}
-      <div className="px-3.5 py-2.5 border-b border-[#EBEBEB] bg-[#FAFAFA] flex items-center justify-between gap-2">
-        <h2 className="text-xs font-bold tracking-wider text-[#050505] whitespace-nowrap">
-          COGNITIVE CHAT
-        </h2>
+    <aside className="w-full lg:w-[var(--chat-w,360px)] shrink-0 border-t lg:border-t-0 lg:border-l border-[#EBEBEB] bg-white flex flex-col min-h-0">
+      {/* Header + Mode Toggle + Text Size */}
+      <div className="px-3 py-2 border-b border-[#EBEBEB] bg-[#FAFAFA] flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2">
+          <h2 className="text-xs font-bold tracking-wider text-[#050505] whitespace-nowrap">
+            COGNITIVE CHAT
+          </h2>
+          <TextSizeControl value={fontSize} onStep={onStepFont} label="Chat" />
+        </div>
         <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[#EFEFEF] border border-[#E5E5E5]">
           <button
             type="button"
             onClick={() => setMode('main')}
-            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+            className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
               mode === 'main'
                 ? 'bg-white text-[#050505] shadow-xs font-semibold'
                 : 'text-[#666666] hover:text-[#050505]'
@@ -196,7 +214,7 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
           <button
             type="button"
             onClick={() => setMode('help')}
-            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+            className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
               mode === 'help'
                 ? 'bg-white text-[#050505] shadow-xs font-semibold'
                 : 'text-[#666666] hover:text-[#050505]'
@@ -276,16 +294,17 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
           isSending={isSending}
           groqConfigured={groqConfigured}
           groqModel={groqModel}
+          fontSize={fontSize}
         />
       ) : (
         <div className="flex-1 overflow-y-auto p-3.5 space-y-3 bg-[#FAFAFA]">
           {mainMessages.length === 0 ? (
             <div className="py-10 text-center space-y-2">
-              <p className="text-xs font-semibold text-[#262626]">
+              <p className={`${textClass} font-semibold text-[#262626]`}>
                 Grounded Document Retrieval
               </p>
-              <p className="text-[11px] text-[#737373]">
-                Questions query your scrubbed host documents with anti-hallucination verification.
+              <p className={`${metaClass} text-[#737373]`}>
+                Questions query your scrubbed host documents with Gemini 4 grounded synthesis and anti-hallucination verification.
               </p>
             </div>
           ) : (
@@ -294,7 +313,7 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
                 return (
                   <div
                     key={msg.id}
-                    className="p-3 rounded-xl bg-[#171717] text-xs text-white ml-5"
+                    className={`p-3 rounded-xl bg-[#171717] ${textClass} text-white ml-5`}
                   >
                     <div className="flex items-center justify-between gap-2 mb-1 text-[10px] text-[#A3A3A3]">
                       <span className="font-bold">YOU</span>
@@ -313,7 +332,7 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
                 return (
                   <div
                     key={msg.id}
-                    className="p-3 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] text-xs text-[#B45309] mr-2 space-y-1.5"
+                    className={`p-3 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] ${textClass} text-[#B45309] mr-2 space-y-1.5`}
                   >
                     <div className="flex items-center justify-between gap-2 text-[10px] font-bold">
                       <span>ANTI-HALLUCINATION GATE</span>
@@ -324,10 +343,17 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
                 );
               }
 
+              const engineLabel =
+                msg.engine === 'gemini-4-hydrogen'
+                  ? 'Gemini 4 Flash'
+                  : msg.engine === 'hybrid-extractive'
+                    ? 'Hybrid BM25'
+                    : null;
+
               return (
                 <div
                   key={msg.id}
-                  className={`p-3 rounded-xl border text-xs mr-2 space-y-2 ${
+                  className={`p-3 rounded-xl border ${textClass} mr-2 space-y-2 ${
                     msg.isOffline || isSecurityBlock
                       ? 'border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]'
                       : 'border-[#EBEBEB] bg-white text-[#171717] shadow-xs'
@@ -344,12 +370,12 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
                     <span className="tabular-nums">{msg.timestamp}</span>
                   </div>
 
-                  <p className="whitespace-pre-wrap break-words leading-relaxed">
+                  <p className="whitespace-pre-wrap break-words">
                     {msg.text}
                   </p>
 
                   {formattedSources.length > 0 && (
-                    <div className="pt-2 border-t border-[#F0F0F0] font-mono-terminal text-[11px] text-[#047857] space-y-0.5">
+                    <div className={`pt-2 border-t border-[#F0F0F0] font-mono-terminal ${metaClass} text-[#047857] space-y-0.5`}>
                       {formattedSources.map((src, idx) => (
                         <div key={idx} className="truncate">
                           {src}
@@ -360,13 +386,18 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
 
                   {(msg.confidence !== undefined ||
                     msg.trustScore !== undefined) && (
-                    <div className="pt-1.5 border-t border-[#F0F0F0] flex items-center justify-between gap-2 text-[10px] text-[#666666] tabular-nums">
+                    <div className="pt-1.5 border-t border-[#F0F0F0] flex items-center justify-between gap-2 flex-wrap text-[10px] text-[#666666] tabular-nums">
                       <span>
                         Confidence:{' '}
                         <span className="font-semibold text-[#050505]">
                           {formatConfidence(msg.confidence)}
                         </span>
                       </span>
+                      {engineLabel && (
+                        <span className="font-mono-terminal text-[#525252]">
+                          {engineLabel}
+                        </span>
+                      )}
                       <span>
                         Trust Score:{' '}
                         <span className="font-semibold text-[#047857]">
@@ -381,7 +412,7 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
           )}
 
           {isSending && (
-            <div className="p-2.5 rounded-xl border border-[#EBEBEB] bg-white text-xs text-[#FF6A00] font-medium">
+            <div className={`p-2.5 rounded-xl border border-[#EBEBEB] bg-white ${textClass} text-[#FF6A00] font-medium`}>
               Running grounded retrieval...
             </div>
           )}
@@ -403,7 +434,7 @@ export default function ChatPanel({ onBackendStatusChange }: ChatPanelProps) {
               ? 'Ask from your documents...'
               : 'Ask Help Chat (no doc access)...'
           }
-          className="flex-1 min-w-0 rounded-xl bg-[#FAFAFA] border border-[#E5E5E5] focus:border-[#FF6A00] outline-none px-3 py-2 text-xs text-[#050505] placeholder:text-[#9CA3AF]"
+          className={`flex-1 min-w-0 rounded-xl bg-[#FAFAFA] border border-[#E5E5E5] focus:border-[#FF6A00] outline-none px-3 py-2 ${textClass} text-[#050505] placeholder:text-[#9CA3AF]`}
         />
         <button
           type="submit"

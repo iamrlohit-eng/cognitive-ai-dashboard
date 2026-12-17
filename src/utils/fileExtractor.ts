@@ -1,191 +1,138 @@
-export interface FileExtractionResult {
-  ok: boolean;
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+const SUPPORTED_TEXT_EXTENSIONS = new Set([
+  'txt',
+  'md',
+  'json',
+  'csv',
+  'log',
+  'py',
+  'js',
+  'jsx',
+  'ts',
+  'tsx',
+  'yaml',
+  'yml',
+  'sql',
+  'sh',
+  'env',
+  'html',
+  'css',
+  'xml',
+]);
+
+export interface ExtractedFileResult {
   text: string;
-  pages: number;
+  pagesCount: number;
   isPdf: boolean;
-  error?: string;
+  status: 'EXTRACTED';
 }
-
-interface PdfJsTextItem {
-  str?: string;
-  hasEOL?: boolean;
-}
-
-interface PdfJsPage {
-  getTextContent: () => Promise<{ items: PdfJsTextItem[] }>;
-}
-
-interface PdfJsDocument {
-  numPages: number;
-  getPage: (pageNumber: number) => Promise<PdfJsPage>;
-}
-
-interface PdfJsLib {
-  GlobalWorkerOptions: {
-    workerSrc: string;
-  };
-  getDocument: (src: { data: ArrayBuffer }) => {
-    promise: Promise<PdfJsDocument>;
-  };
-}
-
-declare global {
-  interface Window {
-    pdfjsLib?: PdfJsLib;
-  }
-}
-
-const PDFJS_WORKER_URL =
-  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-
-const TEXT_EXTENSIONS = [
-  '.txt',
-  '.md',
-  '.json',
-  '.csv',
-  '.log',
-  '.py',
-  '.js',
-  '.ts',
-  '.tsx',
-  '.jsx',
-  '.yaml',
-  '.yml',
-  '.sql',
-  '.sh',
-  '.html',
-  '.css',
-  '.xml',
-  '.env',
-];
 
 export function containsRawPdfMarkers(text: string): boolean {
   return (
-    text.includes('%PDF-1.7') ||
-    text.includes('%PDF-') ||
+    /%PDF-\d/i.test(text) ||
     /\b\d+\s+\d+\s+obj\b/.test(text) ||
-    text.includes('endobj') ||
-    text.includes('/FlateDecode')
+    /\bendobj\b/.test(text) ||
+    /\/FlateDecode\b/.test(text)
   );
-}
-
-function normalizeExtractedText(raw: string): string {
-  return raw
-    .replace(/\r\n/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
 }
 
 export async function extractTextFromFile(
   file: File
-): Promise<FileExtractionResult> {
+): Promise<ExtractedFileResult> {
   const lowerName = file.name.toLowerCase();
+  const ext = lowerName.includes('.') ? lowerName.split('.').pop() || '' : '';
+  const isPdf = ext === 'pdf' || file.type === 'application/pdf';
 
-  if (lowerName.endsWith('.pdf')) {
-    const pdfjsLib = window.pdfjsLib;
-    if (!pdfjsLib) {
-      return {
-        ok: false,
-        text: '',
-        pages: 0,
-        isPdf: true,
-        error:
-          'PDF Parse Error - PDF.js failed to load. Please upload a .txt version.',
-      };
-    }
-
-    pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
+  if (isPdf) {
+    let cleanText = '';
+    let pageCount = 0;
 
     try {
       const arrayBuffer = await file.arrayBuffer();
-      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-      let fullText = '';
+      const loadingTask = pdfjsLib.getDocument({
+        data: new Uint8Array(arrayBuffer),
+      });
+      const pdf = await loadingTask.promise;
+      pageCount = pdf.numPages;
 
+      const pageSections: string[] = [];
       for (let i = 1; i <= pdf.numPages; i++) {
         const page = await pdf.getPage(i);
         const textContent = await page.getTextContent();
-        let pageText = '';
+        const parts: string[] = [];
+
         for (const item of textContent.items) {
-          const str = typeof item.str === 'string' ? item.str : '';
-          if (!str) {
-            if (item.hasEOL) pageText += '\n';
-            continue;
+          if ('str' in item && typeof item.str === 'string') {
+            const chunk = item.str;
+            if (chunk.length > 0) {
+              parts.push(chunk);
+            }
+            if ('hasEOL' in item && item.hasEOL) {
+              parts.push('\n');
+            } else if (chunk.length > 0 && !chunk.endsWith(' ')) {
+              parts.push(' ');
+            }
           }
-          pageText += item.hasEOL ? `${str}\n` : `${str} `;
         }
-        fullText += `${pageText.trim()}\n\n`;
+
+        const pageText = parts
+          .join('')
+          .replace(/[ \t]+\n/g, '\n')
+          .replace(/\n{3,}/g, '\n\n')
+          .replace(/[ \t]{2,}/g, ' ')
+          .trim();
+
+        if (pageText) {
+          pageSections.push(pageText);
+        }
       }
 
-      const cleanText = normalizeExtractedText(fullText);
-
-      if (
-        !cleanText ||
-        cleanText.includes('%PDF-1.7') ||
-        cleanText.includes('1 0 obj') ||
-        cleanText.includes('endobj')
-      ) {
-        return {
-          ok: false,
-          text: '',
-          pages: pdf.numPages,
-          isPdf: true,
-          error:
-            'PDF extraction failed. This PDF is scanned image, please upload .txt version.',
-        };
-      }
-
-      console.log(
-        `PDF Extracted: ${pdf.numPages} pages, ${cleanText.length} characters`
-      );
-
-      return {
-        ok: true,
-        text: cleanText,
-        pages: pdf.numPages,
-        isPdf: true,
-      };
+      cleanText = pageSections.join('\n\n').trim();
     } catch {
-      return {
-        ok: false,
-        text: '',
-        pages: 0,
-        isPdf: true,
-        error:
-          'PDF extraction failed. This PDF is scanned image, please upload .txt version.',
-      };
+      throw new Error(
+        'PDF extraction failed. This PDF is scanned image, please upload .txt version.'
+      );
     }
-  }
 
-  const isSupportedText = TEXT_EXTENSIONS.some((ext) =>
-    lowerName.endsWith(ext)
-  );
-  if (!isSupportedText) {
+    if (!cleanText || containsRawPdfMarkers(cleanText)) {
+      throw new Error(
+        'PDF extraction failed. This PDF is scanned image, please upload .txt version.'
+      );
+    }
+
+    console.log(
+      `PDF Extracted: ${pageCount} pages, ${cleanText.length} characters`
+    );
+
     return {
-      ok: false,
-      text: '',
-      pages: 0,
-      isPdf: false,
-      error: 'Unsupported file type. Please upload .pdf or .txt',
+      text: cleanText,
+      pagesCount: pageCount,
+      isPdf: true,
+      status: 'EXTRACTED',
     };
   }
 
-  const text = await file.text();
-  if (containsRawPdfMarkers(text)) {
+  if (SUPPORTED_TEXT_EXTENSIONS.has(ext) || file.type.startsWith('text/')) {
+    const text = await file.text();
+    if (!text.trim()) {
+      throw new Error('The uploaded text file is empty.');
+    }
+    if (containsRawPdfMarkers(text)) {
+      throw new Error(
+        'PDF extraction failed. This PDF is scanned image, please upload .txt version.'
+      );
+    }
     return {
-      ok: false,
-      text: '',
-      pages: 0,
+      text,
+      pagesCount: 1,
       isPdf: false,
-      error:
-        'PDF extraction failed. This PDF is scanned image, please upload .txt version.',
+      status: 'EXTRACTED',
     };
   }
 
-  return {
-    ok: true,
-    text,
-    pages: 1,
-    isPdf: false,
-  };
+  throw new Error('Unsupported file type. Please upload .pdf or .txt');
 }

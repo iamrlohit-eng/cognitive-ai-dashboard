@@ -1,20 +1,30 @@
 import { useEffect, useRef, useState } from 'react';
 import { Terminal as TerminalIcon } from 'lucide-react';
 import type { TerminalLogEntry } from '../types';
+import { getTextSizeClass, type TextSizePreset } from '../utils/ideLayout';
+import TextSizeControl from './TextSizeControl';
 
 interface TerminalProps {
   logs: TerminalLogEntry[];
+  fontSize: TextSizePreset;
+  onStepFont: (delta: -1 | 1) => void;
   onExecuteCommand: (command: string) => Promise<void>;
 }
 
 const QUICK_COMMANDS = ['/scan', '/status', '/purge', '/help'];
 
-export default function Terminal({ logs, onExecuteCommand }: TerminalProps) {
+export default function Terminal({
+  logs,
+  fontSize,
+  onStepFont,
+  onExecuteCommand,
+}: TerminalProps) {
   const [cmd, setCmd] = useState('');
   const [history, setHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
   const [isRunning, setIsRunning] = useState(false);
   const logsEndRef = useRef<HTMLDivElement | null>(null);
+  const textClass = getTextSizeClass(fontSize);
 
   useEffect(() => {
     logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -58,7 +68,7 @@ export default function Terminal({ logs, onExecuteCommand }: TerminalProps) {
   };
 
   return (
-    <section className="h-[150px] shrink-0 border-t border-[#EBEBEB] bg-white flex flex-col">
+    <section className="h-[var(--terminal-h,156px)] shrink-0 bg-white flex flex-col">
       {/* Header */}
       <div className="px-3.5 py-1.5 border-b border-[#EBEBEB] bg-[#FAFAFA] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
@@ -66,6 +76,7 @@ export default function Terminal({ logs, onExecuteCommand }: TerminalProps) {
           <h3 className="text-[11px] font-bold tracking-wider text-[#050505]">
             TERMINAL
           </h3>
+          <TextSizeControl value={fontSize} onStep={onStepFont} label="Terminal" />
         </div>
 
         <div className="flex items-center gap-1.5 overflow-x-auto">
@@ -83,7 +94,7 @@ export default function Terminal({ logs, onExecuteCommand }: TerminalProps) {
       </div>
 
       {/* Output Logs */}
-      <div className="flex-1 overflow-y-auto px-3.5 py-1.5 space-y-0.5 font-mono-terminal text-xs bg-[#FAFAFA]">
+      <div className={`flex-1 overflow-y-auto px-3.5 py-1.5 space-y-0.5 font-mono-terminal ${textClass} bg-[#FAFAFA]`}>
         {logs.map((entry) => {
           const textColor =
             entry.type === 'error'
@@ -95,7 +106,7 @@ export default function Terminal({ logs, onExecuteCommand }: TerminalProps) {
                   : 'text-[#047857]';
 
           return (
-            <div key={entry.id} className={`leading-5 ${textColor} break-words`}>
+            <div key={entry.id} className={`${textColor} break-words`}>
               <span className="text-[#9CA3AF] mr-2 tabular-nums">
                 [{entry.timestamp}]
               </span>
@@ -108,7 +119,7 @@ export default function Terminal({ logs, onExecuteCommand }: TerminalProps) {
 
       {/* Prompt Input */}
       <div className="border-t border-[#EBEBEB] px-3.5 py-1.5 flex items-center gap-2 bg-white">
-        <span className="font-mono-terminal text-xs font-bold text-[#FF6A00] select-none">
+        <span className={`font-mono-terminal ${textClass} font-bold text-[#FF6A00] select-none`}>
           &gt;
         </span>
         <input
@@ -118,7 +129,7 @@ export default function Terminal({ logs, onExecuteCommand }: TerminalProps) {
           onKeyDown={handleKeyDown}
           disabled={isRunning}
           placeholder="/scan, /status, /purge, /help"
-          className="flex-1 font-mono-terminal bg-transparent text-xs text-[#050505] placeholder:text-[#9CA3AF] outline-none"
+          className={`flex-1 font-mono-terminal bg-transparent ${textClass} text-[#050505] placeholder:text-[#9CA3AF] outline-none`}
         />
       </div>
     </section>

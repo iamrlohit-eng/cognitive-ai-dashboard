@@ -3,27 +3,45 @@
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
   --color-border: var(--border);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
 }
 
 :root {
   --background: #fafafa;
   --foreground: #050505;
+  --card: #ffffff;
+  --card-foreground: #050505;
   --primary: #ff6a00;
   --primary-foreground: #ffffff;
   --secondary: #171717;
   --secondary-foreground: #ffffff;
   --muted: #f4f4f5;
   --muted-foreground: #666666;
+  --accent: #fff7ed;
+  --accent-foreground: #050505;
   --destructive: #dc2626;
   --border: #ebebeb;
+  --chart-1: #ff6a00;
+  --chart-2: #fb923c;
+  --chart-3: #fdba74;
+  --chart-4: #fed7aa;
+  --chart-5: #f59e0b;
 }
 
 .title-curtain-theme {

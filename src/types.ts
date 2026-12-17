@@ -12,9 +12,9 @@ export interface HostFile {
   piiCount: number;
   secretCount: number;
   chunksCount: number;
-  pages?: number;
+  pagesCount?: number;
   isPdf?: boolean;
-  extractionStatus?: 'EXTRACTED' | 'FAILED';
+  status?: 'EXTRACTED' | 'ERROR';
   uploadedAt: string;
   syncedToBackend: boolean;
 }
@@ -35,6 +35,7 @@ export interface ChatMessage {
   trustScore?: string | number;
   provider?: string;
   model?: string;
+  engine?: string;
   isUnknown?: boolean;
   isOffline?: boolean;
   timestamp: string;
@@ -75,3 +76,22 @@ export interface TelemetryData {
   cpu_usage: string;
   firewall_logs: FirewallLogItem[];
 }
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  fullName?: string;
+  avatarUrl?: string;
+  updatedAt?: string;
+  provider: 'google' | 'email';
+}
+
+export interface AuthStatus {
+  configured: boolean;
+  authenticated: boolean;
+  user: AuthUser | null;
+  redirectUri?: string;
+  error?: string;
+}
+

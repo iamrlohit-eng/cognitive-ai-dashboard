@@ -1,21 +1,30 @@
 import { useEffect, useRef } from 'react';
 import { AlertTriangle, HelpCircle } from 'lucide-react';
 import type { ChatMessage } from '../types';
+import {
+  getSmallMetaSizeClass,
+  getTextSizeClass,
+  type TextSizePreset,
+} from '../utils/ideLayout';
 
 interface HelpChatProps {
   messages: ChatMessage[];
   isSending: boolean;
   groqConfigured?: boolean | null;
   groqModel?: string;
+  fontSize?: TextSizePreset;
 }
 
 export default function HelpChat({
   messages,
   isSending,
   groqConfigured = null,
-  groqModel = 'openai/gpt-oss-120b',
+  groqModel = 'llama-3.1-8b-instant',
+  fontSize = 'sm',
 }: HelpChatProps) {
   const endRef = useRef<HTMLDivElement | null>(null);
+  const textClass = getTextSizeClass(fontSize);
+  const metaClass = getSmallMetaSizeClass(fontSize);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -23,7 +32,7 @@ export default function HelpChat({
 
   return (
     <div className="flex-1 overflow-y-auto p-3.5 space-y-3 bg-[#FAFAFA]">
-      <div className="rounded-xl border border-[#EBEBEB] bg-white p-3 text-[11px] text-[#666666] flex items-start gap-2">
+      <div className={`rounded-xl border border-[#EBEBEB] bg-white p-3 ${metaClass} text-[#666666] flex items-start gap-2`}>
         <HelpCircle className="w-4 h-4 text-[#FF6A00] shrink-0 mt-0.5" />
         <span>
           Help Chat assists with dashboard controls, commands, and security
@@ -32,7 +41,7 @@ export default function HelpChat({
       </div>
 
       {groqConfigured === false && (
-        <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3 text-[11px] text-[#92400E] flex items-start gap-2">
+        <div className={`rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3 ${metaClass} text-[#92400E] flex items-start gap-2`}>
           <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
           <span>
             <strong className="font-semibold">GROQ_API_KEY not set in Secrets.</strong>{' '}
@@ -42,14 +51,14 @@ export default function HelpChat({
       )}
 
       {messages.length === 0 ? (
-        <div className="py-8 text-center text-xs text-[#737373]">
+        <div className={`py-8 text-center ${textClass} text-[#737373]`}>
           Ask about Cognitive AI commands, PII scrubbing, or security architecture.
         </div>
       ) : (
         messages.map((msg) => (
           <div
             key={msg.id}
-            className={`p-3 rounded-xl border text-xs leading-relaxed ${
+            className={`p-3 rounded-xl border ${textClass} ${
               msg.role === 'user'
                 ? 'border-[#171717] bg-[#171717] text-white ml-5'
                 : msg.isOffline
@@ -81,7 +90,7 @@ export default function HelpChat({
       )}
 
       {isSending && (
-        <div className="p-2.5 rounded-xl border border-[#EBEBEB] bg-white text-xs text-[#FF6A00] font-medium">
+        <div className={`p-2.5 rounded-xl border border-[#EBEBEB] bg-white ${textClass} text-[#FF6A00] font-medium`}>
           Querying Help Chat...
         </div>
       )}

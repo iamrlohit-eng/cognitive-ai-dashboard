@@ -1,4 +1,4 @@
-import type { ChatSource, FirewallLogItem, TelemetryData } from '../types';
+import type { AuthStatus, ChatSource, FirewallLogItem, TelemetryData } from '../types';
 
 const DEFAULT_TIMEOUT_MS = 3000;
 
@@ -26,7 +26,6 @@ export interface IngestResponse {
   simulated?: boolean;
   filename: string;
   hash?: string;
-  pages?: number;
   pii_masked?: number;
   secrets_found?: number;
   chunks?: number;
@@ -41,6 +40,7 @@ export interface ChatResponse {
   missingKey?: boolean;
   provider?: string;
   model?: string;
+  engine?: string;
   answer: string;
   sources?: ChatSource[];
   confidence?: string | number;
@@ -80,7 +80,6 @@ interface SimFileRecord {
   filename: string;
   sizeBytes: number;
   hash: string;
-  pages: number;
   piiCount: number;
   secretCount: number;
   chunksCount: number;
@@ -124,10 +123,38 @@ export const backendState: {
 };
 
 const STOPWORDS = new Set([
-  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'for', 'from', 'how',
-  'in', 'is', 'it', 'of', 'on', 'or', 'that', 'the', 'this', 'to', 'was',
-  'what', 'when', 'where', 'which', 'who', 'why', 'will', 'with', 'me', 'my',
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'could', 'did', 'do',
+  'does', 'for', 'from', 'give', 'had', 'has', 'have', 'how', 'i', 'in', 'into',
+  'is', 'it', 'its', 'me', 'more', 'my', 'of', 'on', 'or', 'our', 'please',
+  'show', 'tell', 'that', 'the', 'their', 'them', 'there', 'these', 'they',
+  'this', 'those', 'to', 'us', 'was', 'we', 'were', 'what', 'when', 'where',
+  'which', 'who', 'whom', 'whose', 'why', 'will', 'with', 'would', 'you', 'your',
+  'about', 'regarding', 'share', 'detail', 'details', 'info', 'information',
+  'anything', 'something', 'everything', 'find', 'check', 'mention', 'mentioned',
+  'say', 'says', 'said', 'document', 'documents', 'file', 'files', 'uploaded',
 ]);
+
+function simNormalizeStem(word: string): string {
+  if (word.length <= 3) return word;
+  if (word.endsWith('ies') && word.length > 4) return word.slice(0, -3) + 'y';
+  if (word.endsWith('ing') && word.length > 5) return word.slice(0, -3);
+  if (word.endsWith('ed') && word.length > 4) return word.slice(0, -2);
+  if (word.endsWith('es') && word.length > 4) return word.slice(0, -2);
+  if (word.endsWith('s') && !word.endsWith('ss') && word.length > 3) return word.slice(0, -1);
+  return word;
+}
+
+function simTokenize(text: string, keepStopwords = false): string[] {
+  const raw = text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (keepStopwords) return raw;
+  const filtered = raw.filter((w) => !STOPWORDS.has(w));
+  return filtered.length > 0 ? filtered : raw;
+}
 
 function simTimestamp(): string {
   return new Date().toLocaleTimeString('en-US', {
@@ -219,44 +246,95 @@ export function getHash(text: string): string {
 }
 
 export function chunkText(text: string, filename = 'document.txt'): SimChunkRecord[] {
-  const created: SimChunkRecord[] = [];
-  let idx = 1;
-  const paragraphs = text
+  const normalized = text.replace(/\r\n/g, '\n').trim();
+  if (!normalized) return [];
+
+  const blocks = normalized
     .split(/\n{2,}/)
-    .map((p) => p.trim())
+    .map((b) => b.trim())
     .filter(Boolean);
 
-  for (const para of paragraphs) {
-    let remaining = para;
-    while (remaining.length > 0) {
-      let piece = remaining;
-      if (remaining.length > 400) {
-        let splitIdx = remaining.lastIndexOf(' ', 400);
-        if (splitIdx < 200) splitIdx = 400;
-        piece = remaining.slice(0, splitIdx).trim();
-        remaining = remaining.slice(splitIdx).trim();
-      } else {
-        remaining = '';
-      }
-      if (
-        !piece ||
-        piece.includes('%PDF') ||
-        /\b\d+\s+\d+\s+obj\b/.test(piece) ||
-        piece.includes('endobj') ||
-        piece.includes('/FlateDecode')
-      ) {
+  const maxChunkChars = 720;
+  const overlapChars = 120;
+  const rawPieces: string[] = [];
+
+  for (const block of blocks) {
+    if (block.length <= maxChunkChars) {
+      rawPieces.push(block);
+      continue;
+    }
+
+    const sentences = block
+      .split(/(?<=[.!?])\s+|\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    let current = '';
+    for (const sentence of sentences) {
+      if (sentence.length > maxChunkChars) {
+        if (current) {
+          rawPieces.push(current.trim());
+          current = '';
+        }
+        let start = 0;
+        while (start < sentence.length) {
+          let end = Math.min(start + maxChunkChars, sentence.length);
+          if (end < sentence.length) {
+            const lastSpace = sentence.lastIndexOf(' ', end);
+            if (lastSpace > start + 240) end = lastSpace;
+          }
+          const slice = sentence.slice(start, end).trim();
+          if (slice) rawPieces.push(slice);
+          if (end >= sentence.length) break;
+          start = Math.max(start + 1, end - overlapChars);
+        }
         continue;
       }
-      const chunk: SimChunkRecord = {
-        id: `${filename}::chunk_${idx}`,
-        chunkId: String(idx),
-        filename,
-        text: piece,
-      };
-      backendState.chunks.push(chunk);
-      created.push(chunk);
-      idx++;
+
+      const candidate = current ? `${current} ${sentence}` : sentence;
+      if (candidate.length <= maxChunkChars) {
+        current = candidate;
+      } else {
+        if (current) {
+          rawPieces.push(current.trim());
+          const overlapTail = current.slice(-overlapChars).trim();
+          const tailBreak = overlapTail.indexOf(' ');
+          const cleanTail =
+            tailBreak > 0 && overlapTail.length > 40
+              ? overlapTail.slice(tailBreak + 1)
+              : '';
+          current = cleanTail ? `${cleanTail} ${sentence}` : sentence;
+        } else {
+          current = sentence;
+        }
+      }
     }
+
+    if (current.trim()) {
+      rawPieces.push(current.trim());
+    }
+  }
+
+  const created: SimChunkRecord[] = [];
+  let idx = 1;
+  for (const piece of rawPieces) {
+    if (
+      /%PDF-\d/i.test(piece) ||
+      /\b\d+\s+\d+\s+obj\b/.test(piece) ||
+      /\bendobj\b/.test(piece) ||
+      /\/FlateDecode\b/.test(piece)
+    ) {
+      continue;
+    }
+    const chunk: SimChunkRecord = {
+      id: `${filename}::chunk_${idx}`,
+      chunkId: String(idx),
+      filename,
+      text: piece,
+    };
+    backendState.chunks.push(chunk);
+    created.push(chunk);
+    idx++;
   }
   backendState.totalChunks = backendState.chunks.length;
   return created;
@@ -307,7 +385,7 @@ function simulateChat(question: string): ChatResponse {
   }
 
   if (
-    /\b(password|passwd|pwd|phone|mobile|secret|api[_-]?key|token|aadhaar|aadhar)\b/i.test(
+    /\b(password|passwd|pwd|phone|mobile|secret|api[_-]?key|token|aadhaar|aadhar|credit card|pan)\b/i.test(
       question
     )
   ) {
@@ -321,30 +399,31 @@ function simulateChat(question: string): ChatResponse {
     };
   }
 
-  if (/\b(summarize|summary|overview|contents|what is in|whats in|describe)\b/i.test(question)) {
-    const topChunks = backendState.chunks.slice(0, 3);
-    const summaryLines = topChunks.map(
-      (c) => `• [${c.filename}, Chunk ${c.chunkId}] ${c.text.slice(0, 180)}`
+  const isOverview =
+    /\b(summarize|summary|overview|contents|what is in|whats in|describe|explain this|about this document|about the file|key points)\b/i.test(
+      question
     );
+
+  if (isOverview) {
+    const step = Math.max(1, Math.floor(backendState.chunks.length / 4));
+    const sampled: SimChunkRecord[] = [];
+    for (let i = 0; i < backendState.chunks.length && sampled.length < 4; i += step) {
+      sampled.push(backendState.chunks[i]);
+    }
     return {
       ok: true,
       simulated: true,
-      answer: `Grounded Document Overview (${backendState.files.length} file${backendState.files.length === 1 ? '' : 's'}):\n${summaryLines.join('\n')}`,
-      sources: topChunks.map((c) => ({ file: c.filename, chunk: c.chunkId })),
+      engine: 'hybrid-extractive',
+      answer: sampled
+        .map((c) => `• [${c.filename}, Chunk ${c.chunkId}] ${c.text.replace(/\s+/g, ' ').trim()}`)
+        .join('\n'),
+      sources: sampled.map((c) => ({ file: c.filename, chunk: c.chunkId, score: 0.92 })),
       confidence: 'High',
-      trust_score: '90%',
+      trust_score: '92%',
     };
   }
 
-  const rawWords = question
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter(Boolean);
-
-  const meaningful = rawWords.filter((w) => !STOPWORDS.has(w));
-  const questionWords = meaningful.length > 0 ? meaningful : rawWords;
-
+  const questionWords = simTokenize(question, false);
   if (questionWords.length === 0) {
     return {
       ok: true,
@@ -356,42 +435,71 @@ function simulateChat(question: string): ChatResponse {
     };
   }
 
-  let bestChunk: SimChunkRecord | null = null;
-  let bestScore = 0;
-
-  for (const chunk of backendState.chunks) {
-    const lower = chunk.text.toLowerCase();
-    let matches = 0;
-    for (const word of questionWords) {
-      if (lower.includes(word)) {
-        matches++;
-      }
-    }
-    const score = matches / questionWords.length;
-    if (score > bestScore) {
-      bestScore = score;
-      bestChunk = chunk;
-    }
+  const qStems = questionWords.map(simNormalizeStem);
+  const bigrams: string[] = [];
+  for (let i = 0; i < questionWords.length - 1; i++) {
+    bigrams.push(`${questionWords[i]} ${questionWords[i + 1]}`);
   }
 
-  if (bestScore < 0.25 || !bestChunk) {
+  const scored = backendState.chunks
+    .map((chunk) => {
+      const lower = chunk.text.toLowerCase();
+      const tokens = simTokenize(chunk.text, true);
+      const stems = new Set(tokens.map(simNormalizeStem));
+      let matches = 0;
+      for (let i = 0; i < questionWords.length; i++) {
+        if (lower.includes(questionWords[i]) || stems.has(qStems[i])) {
+          matches++;
+        }
+      }
+      let exactPhraseHit = false;
+      let phraseBonus = 0;
+      for (const bg of bigrams) {
+        if (lower.includes(bg)) {
+          exactPhraseHit = true;
+          phraseBonus += 0.22;
+        }
+      }
+      const coverage = matches / questionWords.length;
+      const score = Math.min(1, coverage * 0.85 + Math.min(0.28, phraseBonus));
+      return { chunk, score, exactPhraseHit };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  const best = scored[0];
+  if (!best || best.score < 0.25) {
     return {
       ok: true,
       simulated: true,
       answer: "I don't know from your documents.",
       sources: [],
       confidence: 'Low',
-      trust_score: `${Math.round(bestScore * 100)}%`,
+      trust_score: `${Math.round((best?.score ?? 0) * 100)}%`,
     };
   }
+
+  const topMatches = scored
+    .filter((m) => m.score >= Math.max(0.25, best.score * 0.55))
+    .slice(0, 3);
+  const trustPct = Math.min(
+    99,
+    Math.max(76, Math.round(best.score * 100 + (best.exactPhraseHit ? 8 : 0)))
+  );
 
   return {
     ok: true,
     simulated: true,
-    answer: bestChunk.text.slice(0, 300),
-    sources: [{ file: bestChunk.filename, chunk: bestChunk.chunkId }],
-    confidence: 'High',
-    trust_score: '92%',
+    engine: 'hybrid-extractive',
+    answer: topMatches
+      .map((m) => `[${m.chunk.filename}, Chunk ${m.chunk.chunkId}]\n${m.chunk.text}`)
+      .join('\n\n'),
+    sources: topMatches.map((m) => ({
+      file: m.chunk.filename,
+      chunk: m.chunk.chunkId,
+      score: Number(m.score.toFixed(2)),
+    })),
+    confidence: best.score >= 0.45 || best.exactPhraseHit ? 'High' : 'Medium',
+    trust_score: `${trustPct}%`,
   };
 }
 
@@ -505,8 +613,7 @@ function getSimulatedTelemetry(): TelemetryData {
 // 1. Upload File -> same-origin /api/ingest
 export async function ingestFile(
   filename: string,
-  content: string,
-  pages: number = 1
+  content: string
 ): Promise<IngestResponse> {
   try {
     const res = await fetchWithTimeout(
@@ -514,11 +621,11 @@ export async function ingestFile(
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename, content, pages }),
+        body: JSON.stringify({ filename, content }),
       },
       20000
     );
-    if (res.status === 400 || res.status === 413) {
+    if (res.status === 413 || res.status === 400) {
       const errData = (await res.json().catch(() => ({}))) as { error?: string };
       return {
         ok: false,
@@ -527,7 +634,7 @@ export async function ingestFile(
           errData.error ||
           (res.status === 413
             ? 'File exceeds 50 MB server limit.'
-            : 'PDF Parse Error - Upload .txt version'),
+            : 'Invalid file content.'),
       };
     }
     if (!res.ok) {
@@ -538,7 +645,6 @@ export async function ingestFile(
       ok: true,
       filename: data.filename ?? filename,
       hash: data.hash,
-      pages: Number(data.pages ?? pages),
       pii_masked: Number(data.pii_masked ?? 0),
       secrets_found: Number(data.secrets_found ?? 0),
       chunks: Number(data.chunks ?? 1),
@@ -546,23 +652,6 @@ export async function ingestFile(
       message: data.message,
     };
   } catch {
-    if (
-      content.includes('%PDF-') ||
-      /\b\d+\s+\d+\s+obj\b/.test(content) ||
-      content.includes('endobj')
-    ) {
-      return {
-        ok: false,
-        simulated: true,
-        filename,
-        message:
-          'PDF extraction failed. This PDF is scanned image, please upload .txt version.',
-      };
-    }
-
-    backendState.files = backendState.files.filter((f) => f.filename !== filename);
-    backendState.chunks = backendState.chunks.filter((c) => c.filename !== filename);
-
     const scan = maskPII(content);
     const hash = getHash(content);
     const chunks = chunkText(scan.maskedText, filename);
@@ -572,7 +661,6 @@ export async function ingestFile(
       filename,
       sizeBytes,
       hash,
-      pages,
       piiCount: scan.piiCount,
       secretCount: scan.secretCount,
       chunksCount: chunks.length,
@@ -583,7 +671,6 @@ export async function ingestFile(
       simulated: true,
       filename,
       hash,
-      pages,
       pii_masked: scan.piiCount,
       secrets_found: scan.secretCount,
       chunks: chunks.length,
@@ -602,7 +689,7 @@ export async function chat(question: string): Promise<ChatResponse> {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question }),
       },
-      5000
+      25000
     );
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
@@ -624,6 +711,7 @@ export async function chat(question: string): Promise<ChatResponse> {
     return {
       ok: true,
       provider: 'rag',
+      engine: data.engine,
       answer: data.answer ?? '',
       sources: normalizedSources,
       confidence: data.confidence,
@@ -648,13 +736,13 @@ export async function getHelpChatStatus(): Promise<HelpChatStatus> {
     return {
       provider: 'groq',
       configured: Boolean(data.configured),
-      model: data.model || 'openai/gpt-oss-120b',
+      model: data.model || 'llama-3.1-8b-instant',
     };
   } catch {
     return {
       provider: 'local',
       configured: false,
-      model: 'openai/gpt-oss-120b',
+      model: 'llama-3.1-8b-instant',
     };
   }
 }
@@ -668,7 +756,7 @@ export async function helpChat(question: string): Promise<ChatResponse> {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question }),
       },
-      21000
+      16000
     );
 
     const data = (await res.json().catch(() => ({}))) as {
@@ -684,11 +772,11 @@ export async function helpChat(question: string): Promise<ChatResponse> {
       return {
         ok: true,
         provider: data.provider ?? 'groq',
-        model: data.model ?? 'openai/gpt-oss-120b',
+        model: data.model ?? 'llama-3.1-8b-instant',
         answer: data.answer,
         sources: [],
         confidence: data.provider === 'groq-guard' ? 'Policy Guard' : 'Groq AI',
-        trust_score: data.model ?? 'openai/gpt-oss-120b',
+        trust_score: data.model ?? 'llama-3.1-8b-instant',
       };
     }
 
@@ -699,8 +787,7 @@ export async function helpChat(question: string): Promise<ChatResponse> {
     return {
       ok: false,
       offline: true,
-      provider: 'groq-error',
-      model: data.model ?? 'openai/gpt-oss-120b',
+      provider: 'groq',
       answer: data.error || `Groq Help Chat failed (HTTP ${res.status}).`,
       sources: [],
     };
@@ -771,3 +858,484 @@ export async function getTelemetry(): Promise<TelemetryData> {
     return getSimulatedTelemetry();
   }
 }
+
+// 6. Supabase Google OAuth & Email Auth -> same-origin /api/auth/*
+// Kept strictly in JS memory (never localStorage/sessionStorage) as a fallback when iframe third-party cookies are partitioned.
+let memorySessionToken: string | null = null;
+
+export function setMemorySessionToken(token: string | null): void {
+  memorySessionToken = token && token.trim() ? token.trim() : null;
+}
+
+function getAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  if (!memorySessionToken) return extra;
+  return {
+    ...extra,
+    Authorization: `Bearer ${memorySessionToken}`,
+  };
+}
+
+export async function getAuthStatus(): Promise<AuthStatus> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/auth/status',
+      {
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      },
+      3000
+    );
+    const data = (await res.json().catch(() => ({}))) as Partial<AuthStatus>;
+    if (!data.authenticated && memorySessionToken) {
+      // Clear stale in-memory token if server expired it
+      memorySessionToken = null;
+    }
+    return {
+      configured: Boolean(data.configured),
+      authenticated: Boolean(data.authenticated),
+      user: data.user ?? null,
+      redirectUri: data.redirectUri,
+      error: data.error,
+    };
+  } catch {
+    return {
+      configured: false,
+      authenticated: false,
+      user: null,
+      error: 'Unable to check authentication status.',
+    };
+  }
+}
+
+export async function getGoogleAuthUrl(): Promise<{
+  ok: boolean;
+  flowId?: string;
+  pollToken?: string;
+  startUrl?: string;
+  url?: string;
+  error?: string;
+}> {
+  try {
+    const query = `redirectTo=${encodeURIComponent(getClientCallbackUrl())}`;
+    const res = await fetchWithTimeout(
+      `/api/auth/url?${query}`,
+      { credentials: 'include' },
+      4000
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      flowId?: string;
+      pollToken?: string;
+      startUrl?: string;
+      url?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.url) {
+      return {
+        ok: false,
+        error: data.error || 'Failed to generate Google sign-in URL.',
+      };
+    }
+    return {
+      ok: true,
+      flowId: data.flowId,
+      pollToken: data.pollToken,
+      startUrl: data.startUrl,
+      url: data.url,
+    };
+  } catch {
+    return { ok: false, error: 'Unable to reach authentication server.' };
+  }
+}
+
+export async function pollGoogleFlow(
+  flowId: string,
+  pollToken: string
+): Promise<{
+  ok: boolean;
+  completed: boolean;
+  authenticated?: boolean;
+  user?: AuthStatus['user'];
+  error?: string;
+}> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/auth/poll-flow',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ flowId, pollToken }),
+      },
+      4000
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      completed?: boolean;
+      authenticated?: boolean;
+      user?: AuthStatus['user'];
+      sessionToken?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, completed: false, error: data.error };
+    }
+    if (typeof data.sessionToken === 'string') {
+      setMemorySessionToken(data.sessionToken);
+    }
+    return {
+      ok: true,
+      completed: Boolean(data.completed),
+      authenticated: Boolean(data.authenticated),
+      user: data.user ?? null,
+      error: data.error,
+    };
+  } catch {
+    return { ok: false, completed: false };
+  }
+}
+
+export async function exchangeGoogleCode(
+  code: string,
+  flowId: string
+): Promise<{
+  ok: boolean;
+  authenticated?: boolean;
+  user?: AuthStatus['user'];
+  error?: string;
+}> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/auth/exchange',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ code, flowId }),
+      },
+      12000
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      authenticated?: boolean;
+      user?: AuthStatus['user'];
+      sessionToken?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'Google authentication failed.' };
+    }
+    if (typeof data.sessionToken === 'string') {
+      setMemorySessionToken(data.sessionToken);
+    }
+    return {
+      ok: true,
+      authenticated: Boolean(data.authenticated),
+      user: data.user ?? null,
+    };
+  } catch {
+    return { ok: false, error: 'Unable to complete Google authentication.' };
+  }
+}
+
+export async function logoutAuth(): Promise<boolean> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/auth/logout',
+      {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+      },
+      4000
+    );
+    memorySessionToken = null;
+    return res.ok;
+  } catch {
+    memorySessionToken = null;
+    return false;
+  }
+}
+
+function getClientCallbackUrl(): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return `${window.location.origin}/auth/callback`;
+  }
+  return '/auth/callback';
+}
+
+export async function signInWithEmail(
+  email: string,
+  password: string
+): Promise<{
+  ok: boolean;
+  authenticated?: boolean;
+  unconfirmed?: boolean;
+  invalidCredentials?: boolean;
+  user?: AuthStatus['user'];
+  error?: string;
+}> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/auth/signin',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ email, password }),
+      },
+      12000
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      authenticated?: boolean;
+      unconfirmed?: boolean;
+      invalidCredentials?: boolean;
+      user?: AuthStatus['user'];
+      sessionToken?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        unconfirmed: Boolean(data.unconfirmed),
+        invalidCredentials: Boolean(data.invalidCredentials),
+        error: data.error || 'Sign-in failed.',
+      };
+    }
+    if (typeof data.sessionToken === 'string') {
+      setMemorySessionToken(data.sessionToken);
+    }
+    return {
+      ok: true,
+      authenticated: Boolean(data.authenticated),
+      user: data.user ?? null,
+    };
+  } catch {
+    return { ok: false, error: 'Unable to reach authentication server.' };
+  }
+}
+
+export async function signUpWithEmail(
+  email: string,
+  password: string,
+  fullName?: string,
+  avatarUrl?: string
+): Promise<{
+  ok: boolean;
+  authenticated?: boolean;
+  unconfirmed?: boolean;
+  invalidCredentials?: boolean;
+  existingAccount?: boolean;
+  message?: string;
+  user?: AuthStatus['user'];
+  error?: string;
+}> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/auth/signup',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email,
+          password,
+          fullName: fullName?.trim() || undefined,
+          avatarUrl: avatarUrl?.trim() || undefined,
+          emailRedirectTo: getClientCallbackUrl(),
+        }),
+      },
+      15000
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      authenticated?: boolean;
+      unconfirmed?: boolean;
+      invalidCredentials?: boolean;
+      existingAccount?: boolean;
+      message?: string;
+      user?: AuthStatus['user'];
+      sessionToken?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        unconfirmed: Boolean(data.unconfirmed),
+        invalidCredentials: Boolean(data.invalidCredentials),
+        existingAccount: Boolean(data.existingAccount),
+        error: data.error || 'Sign-up failed.',
+      };
+    }
+    if (typeof data.sessionToken === 'string') {
+      setMemorySessionToken(data.sessionToken);
+    }
+    if (!data.user && !data.unconfirmed) {
+      return signInWithEmail(email, password);
+    }
+    return {
+      ok: true,
+      authenticated: Boolean(data.authenticated),
+      message: data.message,
+      user: data.user ?? null,
+    };
+  } catch {
+    return { ok: false, error: 'Unable to reach authentication server.' };
+  }
+}
+
+export async function resendConfirmationEmail(email: string): Promise<{
+  ok: boolean;
+  message?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/auth/resend-confirmation',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email,
+          emailRedirectTo: getClientCallbackUrl(),
+        }),
+      },
+      12000
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'Unable to resend confirmation email.' };
+    }
+    return { ok: true, message: data.message };
+  } catch {
+    return { ok: false, error: 'Unable to reach authentication server.' };
+  }
+}
+
+export async function completeSessionFromToken(accessToken: string): Promise<{
+  ok: boolean;
+  authenticated?: boolean;
+  user?: AuthStatus['user'];
+  error?: string;
+}> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/auth/session-from-token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ accessToken }),
+      },
+      12000
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      authenticated?: boolean;
+      user?: AuthStatus['user'];
+      sessionToken?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'Unable to verify confirmation token.' };
+    }
+    if (typeof data.sessionToken === 'string') {
+      setMemorySessionToken(data.sessionToken);
+    }
+    return {
+      ok: true,
+      authenticated: Boolean(data.authenticated),
+      user: data.user ?? null,
+    };
+  } catch {
+    return { ok: false, error: 'Unable to reach authentication server.' };
+  }
+}
+
+export async function requestPasswordReset(email: string): Promise<{
+  ok: boolean;
+  message?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/auth/forgot-password',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email,
+          redirectTo: getClientCallbackUrl(),
+        }),
+      },
+      12000
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'Unable to send reset email.' };
+    }
+    return { ok: true, message: data.message };
+  } catch {
+    return { ok: false, error: 'Unable to reach authentication server.' };
+  }
+}
+
+export async function resetPasswordWithToken(
+  accessToken: string,
+  newPassword: string
+): Promise<{
+  ok: boolean;
+  authenticated?: boolean;
+  user?: AuthStatus['user'];
+  message?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/auth/reset-password',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ accessToken, newPassword }),
+      },
+      12000
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      authenticated?: boolean;
+      user?: AuthStatus['user'];
+      sessionToken?: string;
+      message?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'Unable to update password.' };
+    }
+    if (typeof data.sessionToken === 'string') {
+      setMemorySessionToken(data.sessionToken);
+    }
+    return {
+      ok: true,
+      authenticated: Boolean(data.authenticated),
+      user: data.user ?? null,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, error: 'Unable to reach authentication server.' };
+  }
+}
+
+
+
