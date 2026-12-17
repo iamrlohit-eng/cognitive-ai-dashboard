@@ -524,7 +524,7 @@ function simulateHelpChat(question: string, missingKey = false): ChatResponse {
 
   if (q.includes('upload') || q.includes('file')) {
     body =
-      'How to upload files:\n1. Click "Upload File" in the Host Files column.\n2. Select local text, code, CSV, or log files.\n3. Cognitive AI masks PII automatically and assigns [CLEARED], [PII RISK], or [SECRETS].\n4. Click any file to inspect Scrubbed vs. Raw lines in the Editor.';
+      'How to upload files:\n1. Click "Upload File" in the Host Files column.\n2. Select any file (.pdf including scanned/image PDFs, .docx, .pptx, .xlsx, images, audio/video, .txt, .csv, .json, archives, or code).\n3. Cognitive AI extracts text, masks PII automatically, and assigns [CLEARED], [PII RISK], or [SECRETS].\n4. Click any file to inspect Scrubbed vs. Raw lines in the Editor.';
   } else if (q.includes('/scan') || q.includes('scan')) {
     body =
       'Using /scan:\n1. Type /scan in the bottom Terminal or click "Run / Scan" in the Shell toolbar.\n2. It verifies file hashes and reports total PII/secrets masked.';

@@ -31,13 +31,18 @@ import {
 import {
   answerGroundedQuestion,
   chunkDocumentText,
+  extractMultimodalContent,
   isGeminiConfigured,
 } from './server/ragEngine.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
-const DEFAULT_GROQ_MODEL = 'llama-3.1-8b-instant';
+const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
 const SIMILARITY_THRESHOLD = 0.25;
+
+function readEnvClean(name: string): string {
+  return (process.env[name] ?? '').trim().replace(/^["']|["']$/g, '');
+}
 
 const HELP_SYSTEM_PROMPT = `You are the Cognitive AI Help Assistant for the Cognitive AI Dashboard (CyberTechies Project).
 
@@ -47,7 +52,7 @@ Strict Security & Isolation Rules:
 "I cannot access your documents. Please use the main chat for document questions."
 
 Scope (How-To & Dashboard Guidance Only):
-- Explain how to upload files in the Host Files explorer (+ Upload File) and inspect Scrubbed vs. Raw lines in the Editor.
+- Explain how to upload any file format (.pdf including scanned/image PDFs via multimodal OCR, .docx, .pptx, .xlsx, images, audio/video, .txt, .csv, .json, archives, or code) in the Host Files explorer (+ Upload File) and inspect Scrubbed vs. Raw lines in the Editor.
 - Explain security badges: [CLEARED] (no PII/secrets), [PII RISK] (masked email/phone/Aadhaar/PAN/card), and [SECRETS] (redacted passwords/API keys).
 - Explain terminal and shell commands: /scan, /status, /purge (volatile erasure), /clear, and /help.
 - Explain Main Chat (grounded document RAG with source citations, Confidence, and Trust Score), Voice Input / Voice Orb, and Developer Mode telemetry/firewall logs.
@@ -251,7 +256,7 @@ async function startServer() {
   const parseStandardJson = express.json({ limit: '512kb' });
 
   app.use((req: Request, res: Response, next: NextFunction) => {
-    if (req.path === '/api/ingest') {
+    if (req.path === '/api/ingest' || req.path === '/api/extract') {
       parseLargeIngestJson(req, res, next);
     } else {
       parseStandardJson(req, res, next);
@@ -1402,21 +1407,70 @@ async function startServer() {
       port: PORT,
       geminiConfigured: isGeminiConfigured(),
       geminiModel: 'gemini-4-hydrogen',
-      groqConfigured: Boolean(process.env.GROQ_API_KEY?.trim()),
-      groqModel: process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL,
+      groqConfigured: Boolean(readEnvClean('GROQ_API_KEY')),
+      groqModel: DEFAULT_GROQ_MODEL,
       files: state.files.length,
       chunks: state.chunks.length,
     });
   });
 
   app.get('/api/help-chat/status', (_req: Request, res: Response) => {
-    const configured = Boolean(process.env.GROQ_API_KEY?.trim());
-    const model = process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL;
+    const configured = Boolean(readEnvClean('GROQ_API_KEY'));
+    const model = DEFAULT_GROQ_MODEL;
     res.json({
       ok: true,
       provider: 'groq',
       configured,
       model,
+    });
+  });
+
+  // 0. POST /api/extract (Gemini Multimodal OCR for Scanned PDFs, Images, Audio, Video)
+  app.post('/api/extract', async (req: Request, res: Response) => {
+    const rawName = req.body?.filename;
+    const rawMime = req.body?.mimeType;
+    const rawBase64 = req.body?.dataBase64;
+
+    if (typeof rawName !== 'string' || !rawName.trim()) {
+      res.status(400).json({ ok: false, error: 'Valid filename is required.' });
+      return;
+    }
+    if (typeof rawMime !== 'string' || !rawMime.trim()) {
+      res.status(400).json({ ok: false, error: 'Valid mimeType is required.' });
+      return;
+    }
+    if (typeof rawBase64 !== 'string' || !rawBase64.trim()) {
+      res.status(400).json({ ok: false, error: 'Valid base64 data is required.' });
+      return;
+    }
+
+    const filename = path.basename(rawName.trim());
+    const result = await extractMultimodalContent(rawBase64.trim(), rawMime.trim(), filename);
+
+    if (!result.ok || !result.text) {
+      logFirewall(
+        'MULTIMODAL_EXTRACT_FAILED',
+        `Extraction failed for ${filename} (${rawMime}): ${result.error || 'Unknown error'}`,
+        'MEDIUM'
+      );
+      res.status(result.missingKey ? 503 : 502).json({
+        ok: false,
+        missingKey: Boolean(result.missingKey),
+        error: result.error || 'Multimodal extraction failed.',
+      });
+      return;
+    }
+
+    logFirewall(
+      'MULTIMODAL_EXTRACTED',
+      `Extracted ${result.text.length} chars from ${filename} (${rawMime}) via gemini-4-hydrogen`,
+      'LOW'
+    );
+    res.json({
+      ok: true,
+      filename,
+      text: result.text,
+      engine: 'gemini-4-hydrogen',
     });
   });
 
@@ -1627,7 +1681,7 @@ async function startServer() {
     }
 
     if (cmd === '/status') {
-      const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
+      const groqConfigured = Boolean(readEnvClean('GROQ_API_KEY'));
       res.json({
         ok: true,
         command: '/status',
@@ -1708,7 +1762,7 @@ async function startServer() {
       secrets_blocked: state.secretsBlocked,
       vram_usage: `${heapUsedMb} MB Heap / ${rssMb} MB RSS`,
       cpu_usage: `${Math.min(95, Math.max(4, Math.round((state.chunks.length + 2) * 1.8)))}%`,
-      groq_configured: Boolean(process.env.GROQ_API_KEY?.trim()),
+      groq_configured: Boolean(readEnvClean('GROQ_API_KEY')),
       firewall_logs: state.firewallLogs,
     });
   });
@@ -1743,7 +1797,7 @@ async function startServer() {
       return;
     }
 
-    const apiKey = process.env.GROQ_API_KEY?.trim();
+    const apiKey = readEnvClean('GROQ_API_KEY');
     if (!apiKey) {
       res.status(503).json({
         ok: false,
@@ -1753,7 +1807,7 @@ async function startServer() {
       return;
     }
 
-    const model = process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL;
+    const model = DEFAULT_GROQ_MODEL;
 
     try {
       const upstream = await fetch(GROQ_ENDPOINT, {
@@ -1880,6 +1934,16 @@ async function startServer() {
       );
   });
 
+  const pdfDistDir = path.resolve(process.cwd(), 'node_modules', 'pdfjs-dist');
+  const cmapsDir = path.join(pdfDistDir, 'cmaps');
+  const standardFontsDir = path.join(pdfDistDir, 'standard_fonts');
+  if (fs.existsSync(cmapsDir)) {
+    app.use('/pdfjs/cmaps', express.static(cmapsDir));
+  }
+  if (fs.existsSync(standardFontsDir)) {
+    app.use('/pdfjs/standard_fonts', express.static(standardFontsDir));
+  }
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     const distIndex = path.join(distDir, 'index.html');
@@ -1894,7 +1958,7 @@ async function startServer() {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

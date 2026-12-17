@@ -448,7 +448,7 @@ export default function App() {
         res.ok ? 'output' : 'warning',
         res.ok
           ? res.result
-          : '[VOLATILE ERASURE] Local session files wiped; backend at 127.0.0.1:8000 is offline'
+          : '[VOLATILE ERASURE] Local session files wiped; backend (/api/*) is offline'
       );
       return;
     }
@@ -482,8 +482,8 @@ export default function App() {
       appendShellLog(
         online ? 'success' : 'error',
         online
-          ? '[STATUS] FastAPI backend online on 127.0.0.1:8000'
-          : '[SYNC OFFLINE] Local FastAPI backend is offline'
+          ? '[STATUS] Security backend online (/api/*)'
+          : '[SYNC OFFLINE] Security backend (/api/*) is offline'
       );
     }
   };

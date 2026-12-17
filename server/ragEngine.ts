@@ -527,3 +527,92 @@ export async function answerGroundedQuestion(
     geminiError: geminiOut.error,
   };
 }
+
+export async function extractMultimodalContent(
+  base64Data: string,
+  mimeType: string,
+  filename: string
+): Promise<{ ok: boolean; text?: string; error?: string; missingKey?: boolean }> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    return {
+      ok: false,
+      missingKey: true,
+      error: 'GEMINI_API_KEY is not configured for multimodal OCR extraction.',
+    };
+  }
+
+  const normalizedMime = mimeType.toLowerCase();
+  let blockType: 'document' | 'image' | 'audio' | 'video' = 'document';
+  let instructionPrompt =
+    `Extract all text, headings, tables, slide text, labels, and key visual information from "${filename}" verbatim in clean readable plain text. Preserve structure and line breaks.`;
+
+  if (normalizedMime.startsWith('image/')) {
+    blockType = 'image';
+    instructionPrompt =
+      `Perform complete OCR and visual extraction on image "${filename}". Transcribe all visible text verbatim first, then briefly describe key visual details, charts, or UI elements in clean plain text.`;
+  } else if (normalizedMime.startsWith('audio/')) {
+    blockType = 'audio';
+    instructionPrompt =
+      `Transcribe all spoken words and key audio content from "${filename}" into clean plain text.`;
+  } else if (normalizedMime.startsWith('video/')) {
+    blockType = 'video';
+    instructionPrompt =
+      `Transcribe all spoken dialogue, on-screen text, and summarize key visual frames from video "${filename}" in clean plain text.`;
+  }
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const interaction = await Promise.race([
+        ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          input: [
+            {
+              type: blockType,
+              mime_type: mimeType,
+              data: base64Data,
+            },
+            {
+              type: 'text',
+              text: instructionPrompt,
+            },
+          ],
+          system_instruction:
+            'You are a high-accuracy document OCR and content extractor. Return only the extracted plain text content without markdown code fences or conversational filler.',
+          store: false,
+        }),
+        new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(() => {
+            reject(new Error('Gemini multimodal extraction timed out'));
+          }, 30000);
+        }),
+      ]);
+
+      const extractedText = interaction.output_text?.trim();
+      if (extractedText) {
+        return { ok: true, text: extractedText };
+      }
+      return { ok: false, error: 'Gemini returned empty extraction output.' };
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/429|RESOURCE_EXHAUSTED|503|502|500/i.test(msg) && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      break;
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+    }
+  }
+
+  return {
+    ok: false,
+    error:
+      lastError instanceof Error
+        ? lastError.message
+        : 'Multimodal extraction failed.',
+  };
+}

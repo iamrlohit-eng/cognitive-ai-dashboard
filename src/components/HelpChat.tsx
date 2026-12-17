@@ -19,7 +19,7 @@ export default function HelpChat({
   messages,
   isSending,
   groqConfigured = null,
-  groqModel = 'llama-3.1-8b-instant',
+  groqModel = 'openai/gpt-oss-120b',
   fontSize = 'sm',
 }: HelpChatProps) {
   const endRef = useRef<HTMLDivElement | null>(null);

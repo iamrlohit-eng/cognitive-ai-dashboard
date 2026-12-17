@@ -95,7 +95,9 @@ export default function FileExplorer({
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
             <div className="flex-1 min-w-0">
               <div className="font-bold leading-tight">
-                PDF Parse Error - Upload .txt version
+                {uploadError.toLowerCase().includes('pdf')
+                  ? 'PDF Parse Error'
+                  : 'File Upload Error'}
               </div>
               <div className="text-[10px] text-[#991B1B] mt-0.5 break-words">
                 {uploadError}
@@ -137,7 +139,7 @@ export default function FileExplorer({
                 : 'No matching files.'}
             </p>
             <p className={`${metaClass} text-[#737373]`}>
-              Upload .pdf, .txt, .md, .json, .py, .log, or .csv files to inspect and scrub.
+              Upload any file (.pdf, .docx, .pptx, .xlsx, .png/.jpg, .txt, .csv, .json, code) to extract and scrub.
             </p>
           </div>
         ) : (
